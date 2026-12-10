@@ -13,17 +13,30 @@ This repository intentionally excludes:
 - Roland V-Synth XT operating-system images, firmware, ROMs, dumps, samples and user-provided packages.
 - Private source, credentials, private test logs and unreleased binaries.
 
-The Actions workflow runs without setting `VSYNTH_XT_ZIP`, `VXT_SNAP`, or other firmware/snapshot inputs. Tests that require a user's own Roland package or boot snapshot are skipped or ignored by their normal test contracts. No firmware is downloaded, cached or uploaded.
+The Actions workflow runs without setting `VSYNTH_ZIP`, `VSYNTH_XT_ZIP`, or firmware snapshot inputs. Tests that require a user's own Roland package or boot snapshot are skipped or ignored by their normal test contracts. No firmware is downloaded, cached or uploaded.
+
+## Routine CI and exhaustive native corpus
+
+Routine CI tests the non-plugin workspace on Windows, macOS and Linux. The long-running native ESP cross-engine differential corpus is compiled in routine CI but not executed on every push. It can be run manually from GitHub Actions by selecting **Run workflow** and enabling `run_native_corpus`. This keeps normal feedback practical without deleting, weakening or changing the exhaustive test itself.
+
+Matrix concurrency and Cargo build parallelism are both capped at two.
 
 ## Run locally
 
 Requires Rust 1.97 or newer and the platform development libraries required by winit, softbuffer and cpal.
 
+Routine tests:
+
 ```sh
-cargo test --workspace --locked --jobs 2
+cargo test --workspace --exclude esp-native --locked --jobs 2
+cargo test -p esp-native --test cross_engine --no-run --locked --jobs 2
 ```
 
-The public workflow runs the same command on Windows, macOS and Linux. Matrix concurrency and Cargo build parallelism are both capped at two.
+The optional exhaustive test:
+
+```sh
+cargo test -p esp-native --test cross_engine --locked --jobs 2
+```
 
 ## Provenance and licences
 

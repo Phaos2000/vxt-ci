@@ -5,6 +5,12 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      run_native_corpus:
+        description: "Run the exhaustive native ESP differential corpus (long-running)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -54,5 +60,27 @@ jobs:
           workspaces: |
             . -> target
 
-      - name: Test non-plugin workspace (no Roland firmware or snapshots)
-        run: cargo test --workspace --locked --jobs 2
+      - name: Test routine non-plugin workspace (skip long native differential corpus)
+        run: cargo test --workspace --exclude esp-native --locked --jobs 2
+
+      - name: Compile native ESP differential corpus without running it
+        run: cargo test -p esp-native --test cross_engine --no-run --locked --jobs 2
+
+  native-esp-corpus:
+    name: Exhaustive native ESP differential corpus
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_native_corpus }}
+    needs: test
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+
+      - name: Run exhaustive native ESP differential corpus
+        run: cargo test -p esp-native --test cross_engine --locked --jobs 2
