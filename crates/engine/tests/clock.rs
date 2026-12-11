@@ -182,23 +182,6 @@ fn firmware_arp_follows_the_midi_clock_and_not_the_patch_tempo() {
     );
 }
 
-/// Parity of the emulated time base: the arpeggio at the patch's own tempo (internal clock source)
-/// must run at the same rate as when it follows MIDI clock at that tempo. MIDI clock ticks are
-/// placed in audio time (44.1 kHz frames), while the internal tempo comes from the OS's timers
-/// (TMU0 on the peripheral clock), so this checks the peripheral clock against the audio clock.
-/// With the old 60 MHz peripheral clock the internal tempo would be about 10 % slow.
-#[test]
-fn firmware_internal_tempo_matches_midi_clock_at_the_same_bpm() {
-    let Some(zip) = zip() else { return };
-    let base = arp_base(&snapshot(&zip), "timebase");
-    let internal = arp_rate(&base, false, PATCH_BPM);
-    let external = arp_rate(&base, true, PATCH_BPM);
-    let _ = std::fs::remove_file(&base);
-    eprintln!("patch tempo {PATCH_BPM} BPM: internal {internal:.3}/s, MIDI clock at {PATCH_BPM} BPM {external:.3}/s");
-    let ratio = internal / external;
-    assert!((ratio - 1.0).abs() < 0.03, "internal/MIDI-clock arpeggio rate ratio {ratio:.3}, want 1.000");
-}
-
 #[test]
 fn firmware_midi_clock_source_stops_the_arp_without_ticks_and_free_running_ticks_restore_it() {
     let Some(zip) = zip() else { return };

@@ -360,3 +360,58 @@ fn mem_set_t(b: &mut FunctionBuilder, cpu: Value, t: Value) {
     let new = b.ins().bor(cleared, t);
     b.ins().store(MemFlagsData::trusted(), new, cpu, cpu_off::SR as i32);
 }
+
+impl RegCache {
+    /// Entry of a function that receives the registers in `carry` as arguments (see
+    /// `codegen::Abi`): their variables are defined from `values` (bits, in mask order) and every
+    /// other held register is loaded from the CPU. The registers in `carry` must be held and
+    /// dirty: the CPU's copy of them may be stale.
+    pub fn load_entry(&self, b: &mut FunctionBuilder, carry: u64, values: &[Value]) {
+        debug_assert_eq!(carry & !self.dirty, 0, "carried registers must be dirty");
+        let mut it = values.iter();
+        for reg in Reg::all() {
+            let Some(var) = self.vars[reg.index()] else { continue };
+            if carry & reg.bit() != 0 {
+                let v = *it.next().expect("one value per carried register");
+                let v = bits_to_var(b, reg, v);
+                b.def_var(var, v);
+            } else {
+                let v = mem_var(b, self.k.cpu, reg);
+                b.def_var(var, v);
+            }
+        }
+        debug_assert!(it.next().is_none(), "one value per carried register");
+    }
+
+    /// The current values of the registers in `carry` as bits (I32), in mask order: the variable
+    /// of a held register, the CPU's copy of any other. Records no access (the values are handed
+    /// to the next function, which is not this emission's inline code).
+    pub fn values_of(&self, b: &mut FunctionBuilder, carry: u64) -> Vec<Value> {
+        let mut out = Vec::new();
+        for reg in Reg::all() {
+            if carry & reg.bit() == 0 {
+                continue;
+            }
+            let v = match self.vars[reg.index()] {
+                Some(var) => {
+                    let v = b.use_var(var);
+                    var_to_bits(b, reg, v)
+                }
+                None => mem_bits(b, self.k.cpu, reg),
+            };
+            out.push(v);
+        }
+        out
+    }
+}
+
+/// The CPU's copy of `reg` as bits (I32; T as 0 or 1). For code outside a [`RegCache`], such as
+/// the entry shim (`codegen::shim`).
+pub fn mem_bits(b: &mut FunctionBuilder, cpu: Value, reg: Reg) -> Value {
+    if reg == Reg::T { mem_get_t(b, cpu) } else { mem_get(b, cpu, reg) }
+}
+
+/// Every register in `mask`, in index order.
+pub fn regs_in(mask: u64) -> impl Iterator<Item = Reg> {
+    Reg::all().filter(move |r| mask & r.bit() != 0)
+}

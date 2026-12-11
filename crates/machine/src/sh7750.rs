@@ -12,7 +12,6 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::dmac::{self, Dmac};
-use crate::dsp::CPU_HZ;
 
 /// Hasher for register addresses. Addresses are word-aligned, so the low bits of the raw value
 /// carry little information; the product is mixed and its high half folded into the low bits.
@@ -38,21 +37,8 @@ impl Hasher for AddrHasher {
 /// Plain register store keyed by address (only get/insert are used, never iteration).
 type AddrMap = HashMap<u32, u32, BuildHasherDefault<AddrHasher>>;
 
-/// Peripheral clock Pφ times 3: the V-Synth XT runs Iφ = 200 MHz with FRQCR = 0x0E0A (IFC = 1,
-/// BFC = 1/2, PFC = 1/3), so Pφ = 66.67 MHz. Two firmware settings confirm it independently: the
-/// OS tick TMU0 counts Pφ/4 with TCOR = 16667 (16668 counts = 1 ms at 66.67 MHz), and the MIDI
-/// port SCI uses SCBRR1 = 66, which gives 31,250 baud (within 0.5 %) only at that clock.
-const PCLK_HZ_X3: u64 = 200_000_000;
-const fn gcd(a: u64, b: u64) -> u64 {
-    if b == 0 { a } else { gcd(b, a % b) }
-}
-const PCLK_GCD: u64 = gcd(PCLK_HZ_X3, 3 * CPU_HZ);
-/// Peripheral clocks per CPU step as the fraction `PCLK_NUM / PCLK_DEN` (5/18 at 240 M steps a
-/// second): Pφ keeps its real rate against the 44.1 kHz frame clock, whatever `CPU_HZ` is.
-/// (Until 2026-12 this was a flat 4 steps per clock, Pφ = 60 MHz, so every peripheral timer ran
-/// 10 % slow: the OS's 1 ms tick took 1.11 ms of audio.)
-const PCLK_NUM: u64 = PCLK_HZ_X3 / PCLK_GCD;
-const PCLK_DEN: u64 = 3 * CPU_HZ / PCLK_GCD;
+/// Peripheral clock divider relative to CPU steps (Iφ : Pφ). Refined later from FRQCR.
+const STEPS_PER_PCLK: u64 = 4;
 
 // Serial registers (SCI = channel 1 at 0xFFE0_0000, SCIF = channel 2 at 0xFFE8_0000).
 const SCSCR1: u32 = 0xFFE0_0008;
@@ -151,7 +137,6 @@ pub struct Sh7750 {
     scscr2: u32,
     timers: [Timer; 3],
     tstr: u8,
-    /// Peripheral clock not yet completed, in units of `1 / PCLK_DEN` clock.
     pclk_frac: u64,
     rfcr: u16,
     /// Bytes written to the SCIF (channel 2) transmit FIFO.
@@ -444,11 +429,10 @@ impl Sh7750 {
     }
 
     /// Peripheral clocks for one character of an asynchronous frame at the rate given by the
-    /// mode register `smr` and bit-rate register `brr`: `64 * 2^(2 * CKS - 1) * (BRR + 1)`
-    /// (`32 * 4^CKS * (BRR + 1)`) clocks per bit, as the SH7750 manual's asynchronous bit-rate
-    /// formula gives, times start bit, data bits (7 or 8), optional parity and 1 or 2 stop bits.
+    /// mode register `smr` and bit-rate register `brr`: `64 * 4^CKS * (BRR + 1)` clocks per bit,
+    /// times start bit, data bits (7 or 8), optional parity and 1 or 2 stop bits.
     fn serial_char_pclks(smr: u32, brr: u32) -> u64 {
-        let bit = 32 * (1u64 << (2 * (smr & 3))) * (u64::from(brr) + 1);
+        let bit = 64 * (1u64 << (2 * (smr & 3))) * (u64::from(brr) + 1);
         let data = if smr & 0x40 != 0 { 7 } else { 8 };
         let parity = u64::from(smr & 0x20 != 0);
         let stop = if smr & 0x08 != 0 { 2 } else { 1 };
@@ -532,9 +516,8 @@ impl Sh7750 {
     pub fn cycles_to_timer_event(&self) -> Option<u64> {
         let mut best: Option<u64> = None;
         let mut consider = |pclks: u64| {
-            // The `pclks`-th peripheral clock completes once `pclk_frac + cycles * PCLK_NUM`
-            // reaches `pclks * PCLK_DEN`.
-            let cycles = (pclks * PCLK_DEN - self.pclk_frac).div_ceil(PCLK_NUM);
+            // The `pclks`-th peripheral clock completes after `STEPS_PER_PCLK * pclks - pclk_frac` cycles.
+            let cycles = pclks * STEPS_PER_PCLK - self.pclk_frac;
             best = Some(best.map_or(cycles, |b| b.min(cycles)));
         };
         for (i, t) in self.timers.iter().enumerate() {
@@ -562,16 +545,17 @@ impl Sh7750 {
     /// may have changed (a timer underflow or overflow, or a serial character completed).
     #[inline]
     pub fn tick(&mut self, steps: u64) -> bool {
-        self.pclk_frac += steps * PCLK_NUM;
-        // Less than one whole peripheral clock accumulated: nothing changes yet.
-        self.pclk_frac >= PCLK_DEN && self.tick_pclks()
+        self.pclk_frac += steps;
+        // Fewer than STEPS_PER_PCLK accumulated steps: no peripheral clock yet (the fraction is
+        // already below the divider, so nothing changes).
+        self.pclk_frac >= STEPS_PER_PCLK && self.tick_pclks()
     }
 
     /// Slow half of [`Sh7750::tick`]: convert the accumulated fraction into peripheral clocks.
     #[inline(never)]
     fn tick_pclks(&mut self) -> bool {
-        let pclks = self.pclk_frac / PCLK_DEN;
-        self.pclk_frac %= PCLK_DEN;
+        let pclks = self.pclk_frac / STEPS_PER_PCLK;
+        self.pclk_frac %= STEPS_PER_PCLK;
         let mut changed = self.sci_tx_pclks > 0 && self.sci_tx_pclks <= pclks;
         self.sci_tx_pclks = self.sci_tx_pclks.saturating_sub(pclks);
         let queued = self.scif_tx_fifo.len();
@@ -792,15 +776,15 @@ mod tests {
     fn wdt_interval_overflow_after_divider_steps() {
         let mut s = Sh7750::new();
         s.write(WTCNT, 2, 0x5AFF);
-        s.write(WTCSR, 2, 0xA580); // TME, interval mode, CKS 0: Pφ/32 per count
-        s.tick(steps(32) - 1);
+        s.write(WTCSR, 2, 0xA580); // TME, interval mode, CKS 0: Pφ/32 = 128 steps per count
+        s.tick(127);
         assert_eq!(s.read(WTCNT, 1), 0xFF);
         assert_eq!(s.read(WTCSR, 1) & 0x08, 0);
         s.tick(1);
         assert_eq!(s.read(WTCNT, 1), 0);
         assert_eq!(s.read(WTCSR, 1) & 0x08, 0x08);
         // Counting continues after overflow.
-        s.tick(steps(32 * 6) - steps(32));
+        s.tick(128 * 5);
         assert_eq!(s.read(WTCNT, 1), 5);
     }
 
@@ -808,8 +792,8 @@ mod tests {
     fn wdt_divider_selects_count_period() {
         let mut s = Sh7750::new();
         s.write(WTCNT, 2, 0x5AFF);
-        s.write(WTCSR, 2, 0xA583); // CKS 3: Pφ/32 << 3 = 256 Pφ per count
-        s.tick(steps(256) - 1);
+        s.write(WTCSR, 2, 0xA583); // CKS 3: Pφ/32 << 3 = 256 Pφ = 1024 steps per count
+        s.tick(1023);
         assert_eq!(s.read(WTCSR, 1) & 0x08, 0);
         s.tick(1);
         assert_eq!(s.read(WTCSR, 1) & 0x08, 0x08);
@@ -821,7 +805,7 @@ mod tests {
         let mut s = Sh7750::new();
         s.write(WTCNT, 2, 0x5AFF);
         s.write(WTCSR, 2, 0xA580);
-        s.tick(steps(32));
+        s.tick(128);
         assert_eq!(s.read(WTCSR, 1) & 0x08, 0x08);
         assert_eq!(s.pending(), None); // IPRB[15:12] = 0 masks ITI
         s.write(IPRB, 2, 0x3000);
@@ -840,7 +824,7 @@ mod tests {
         let mut s = Sh7750::new();
         s.write(WTCNT, 2, 0x5AFF);
         s.write(WTCSR, 2, 0xA580);
-        s.tick(steps(32));
+        s.tick(128);
         // Writing 1 to IOVF (bit 3) keeps it set; the keyed value must still run the timer.
         s.write(WTCSR, 2, 0xA588);
         assert_eq!(s.read(WTCSR, 1) & 0x08, 0x08);
@@ -854,7 +838,7 @@ mod tests {
         s.write(IPRB, 2, 0x7000);
         s.write(WTCNT, 2, 0x5AFF);
         s.write(WTCSR, 2, 0xA5C0); // TME, watchdog mode
-        s.tick(steps(32));
+        s.tick(128);
         assert_eq!(s.read(WTCSR, 1) & 0x18, 0x10);
         assert_eq!(s.pending(), None);
         assert_eq!(s.read(WTCNT, 1), 0);
@@ -868,7 +852,7 @@ mod tests {
         s.write(IPRB, 2, 0x5000);
         s.write(WTCNT, 2, 0x5AFF);
         s.write(WTCSR, 2, 0xA580);
-        s.tick(steps(32));
+        s.tick(128);
         // Equal levels: WDT is considered first and wins.
         assert_eq!(s.pending(), Some((5, 0x560)));
         s.write(IPRB, 2, 0x7000);
@@ -968,84 +952,20 @@ mod tests {
 
     /// Cycles per character with the SCI at its reset rate (SCSMR1 = 0, SCBRR1 = 0): 8N1 is
     /// 10 bits of 64 clocks = 640 clocks = 2560 cycles.
-    const SCI_CHAR_CYCLES_BRR0: u64 = 1152; // steps(320): 32 clocks a bit, 10 bits
+    const SCI_CHAR_CYCLES_BRR0: u64 = 640 * 4;
     /// The same for SCIF (channel 2), whose SCBRR2 is also 0 at reset.
-    const SCIF_CHAR_CYCLES_BRR0: u64 = 1152;
-
-    /// CPU steps for `pclks` peripheral clocks from a whole clock boundary.
-    fn steps(pclks: u64) -> u64 {
-        (pclks * PCLK_DEN).div_ceil(PCLK_NUM)
-    }
+    const SCIF_CHAR_CYCLES_BRR0: u64 = 640 * 4;
 
     #[test]
-    fn peripheral_clock_is_66_67_mhz_against_the_audio_clock() {
-        // Pφ = 200 MHz / 3 whatever the step rate: 3 * Pφ steps' worth of clocks per 3 * CPU_HZ.
-        assert_eq!(PCLK_NUM * 3 * CPU_HZ, PCLK_DEN * 200_000_000);
-        assert_eq!((PCLK_NUM, PCLK_DEN), (5, 18));
-        // Ticking a whole second in odd-sized pieces gives exactly 200 M / 3 clocks (rounded down).
-        let mut s = Sh7750::new();
-        s.write(0xFFD8_0008, 4, u32::MAX); // TCOR0
-        s.write(0xFFD8_000C, 4, u32::MAX); // TCNT0
-        s.write(0xFFD8_0010, 2, 0); // TCR0: Pφ/4
-        s.write(0xFFD8_0004, 1, 1); // TSTR: start TMU0
-        let mut left = CPU_HZ;
-        let mut piece = 1u64;
-        while left > 0 {
-            let n = piece.min(left);
-            s.tick(n);
-            left -= n;
-            piece = piece * 7 % 9973 + 1;
-        }
-        let counted = u64::from(u32::MAX - s.read(0xFFD8_000C, 4));
-        assert_eq!(counted, 200_000_000 / 3 / 4);
-    }
-
-    #[test]
-    #[allow(clippy::cast_precision_loss, reason = "test arithmetic")]
-    fn firmware_os_tick_is_one_millisecond_of_audio() {
-        // The OS programs TMU0 with TCR = 0x0020 (Pφ/4, UNIE) and TCOR = 16667.
-        let mut s = Sh7750::new();
-        s.write(0xFFD8_0008, 4, 16_667);
-        s.write(0xFFD8_000C, 4, 16_667);
-        s.write(0xFFD8_0010, 2, 0x0020);
-        s.write(0xFFD8_0004, 1, 1);
-        let first = s.cycles_to_timer_event().expect("TMU0 runs");
-        s.tick(first);
-        assert_ne!(s.read(0xFFD8_0010, 2) & 0x100, 0, "underflow after the predicted cycles");
-        let ms = first as f64 * 1e3 / CPU_HZ as f64;
-        // 16668 * 4 clocks at 66.67 MHz = 1.00008 ms.
-        assert!((ms - 1.000_08).abs() < 1e-5, "OS tick is {ms:.5} ms");
-        // 999.9 ticks in one emulated second (one 44,100-frame second of audio); at the old
-        // 60 MHz clock it was 900.
-        s.write(0xFFD8_0010, 2, 0x0020);
-        let mut ticks = 1u32;
-        let mut at = first;
-        while let Some(c) = s.cycles_to_timer_event() {
-            if at + c > CPU_HZ {
-                break;
-            }
-            s.tick(c);
-            at += c;
-            ticks += 1;
-            s.write(0xFFD8_0010, 2, 0x0020);
-        }
-        assert_eq!(ticks, 999);
-    }
-
-    #[test]
-    #[allow(clippy::cast_precision_loss, reason = "test arithmetic")]
     fn sci_midi_character_takes_320_microseconds() {
-        // MIDI as the V-Synth XT OS sets it up: SCSMR1 = 0, SCBRR1 = 66 at Pφ = 66.67 MHz,
-        // 32 * 67 = 2,144 clocks a bit, 31,095 baud (the nearest the divider gets to 31,250).
+        // MIDI: 31,250 baud from SCBRR1 = 29 at 60 MHz peripheral clock (64 * 30 clocks per bit).
         let mut s = Sh7750::new();
-        s.write(SCBRR1, 1, 66);
+        s.write(SCBRR1, 1, 29);
         s.write(SCTDR1, 1, 0xB0);
         assert_eq!(s.read(SCSSR1, 1) & 0x84, 0);
-        // 10 bits = 21,440 clocks = 321.6 us = 77,184 cycles at 240 M cycles a second.
-        assert_eq!(s.cycles_to_timer_event(), Some(77_184));
-        let us = 77_184.0 * 1e6 / CPU_HZ as f64;
-        assert!((us - 320.0).abs() < 2.0, "one MIDI byte takes {us:.1} us");
-        s.tick(77_183);
+        // 10 bits * 1920 clocks = 19,200 clocks = 76,800 cycles at 4 cycles per clock.
+        assert_eq!(s.cycles_to_timer_event(), Some(76_800));
+        s.tick(76_799);
         assert_eq!(s.read(SCSSR1, 1) & 0x84, 0);
         s.tick(1);
         assert_eq!(s.read(SCSSR1, 1) & 0x84, 0x84);

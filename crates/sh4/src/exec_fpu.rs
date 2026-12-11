@@ -9,7 +9,6 @@ use crate::Bus;
 use crate::cpu::{Cpu, ExResult, Flow, fpscr};
 use crate::decode::{Op, m, n};
 use crate::round;
-use crate::vector;
 
 /// IEEE sign bit of a 32-bit word.
 const SIGN: u32 = 0x8000_0000;
@@ -294,6 +293,11 @@ impl Cpu {
         }
     }
 
+    /// XF element at index `i` (the XMTRX storage in the non-visible bank).
+    fn xf_in(&self, i: usize) -> f32 {
+        self.flush32(f32::from_bits(self.fr[self.fbank() ^ 1][i]))
+    }
+
     // ---------------- arithmetic ----------------
 
     /// `FRn op= FRm` (single) or `DRn op= DRm` (double, register numbers masked to even).
@@ -353,35 +357,32 @@ impl Cpu {
         self.s_out(rn, r);
     }
 
-    /// `FIPR FVm, FVn`: `FR[4*vn+3]` = dot product of `FV[m]` and `FV[n]`, as the SH7750's vector
-    /// unit computes it (truncated 28-bit products, one rounding: see [`crate::vector`]). With
-    /// FPSCR.PR set the hardware does nothing.
+    /// `FIPR FVm, FVn`: `FR[4*vn+3]` = dot product of `FV[m]` and `FV[n]`, accumulated in f64.
     fn fipr(&mut self, raw: u16) {
-        if self.pr() {
-            return;
-        }
         let vn = usize::from((raw >> 10) & 3) * 4;
         let vm = usize::from((raw >> 8) & 3) * 4;
-        let a: [u32; 4] = std::array::from_fn(|i| self.fr_bits(vm + i));
-        let b: [u32; 4] = std::array::from_fn(|i| self.fr_bits(vn + i));
-        let r = vector::fipr(a, b, self.to_zero(), self.fpscr & fpscr::DN != 0);
-        self.set_fr_bits(vn + 3, r);
+        let mut acc = 0.0f64;
+        for i in 0..4 {
+            acc += f64::from(self.s_in(vm + i)) * f64::from(self.s_in(vn + i));
+        }
+        let r = self.to_f32(acc);
+        self.s_out(vn + 3, r);
     }
 
-    /// `FTRV XMTRX, FVn`: `FV[n] = XMTRX * FV[n]`, where XMTRX element (row i, column j) is
-    /// `XF[i + 4*j]`, as four hardware inner products (see [`crate::vector`]). With FPSCR.PR set
-    /// the hardware does nothing.
+    /// `FTRV XMTRX, FVn`: `FV[n] = XMTRX * FV[n]`, where XMTRX element (row i, column j) is `XF[i + 4*j]`.
     fn ftrv(&mut self, raw: u16) {
-        if self.pr() {
-            return;
-        }
         let base = usize::from((raw >> 10) & 3) * 4;
-        let xb = self.fbank() ^ 1;
-        let m: [u32; 16] = std::array::from_fn(|i| self.fr[xb][i]);
-        let v: [u32; 4] = std::array::from_fn(|j| self.fr_bits(base + j));
-        let out = vector::ftrv(&m, v, self.to_zero(), self.fpscr & fpscr::DN != 0);
+        let v: [f32; 4] = std::array::from_fn(|j| self.s_in(base + j));
+        let mut out = [0f32; 4];
+        for (i, o) in out.iter_mut().enumerate() {
+            let mut acc = 0.0f64;
+            for (j, &x) in v.iter().enumerate() {
+                acc += f64::from(self.xf_in(i + 4 * j)) * f64::from(x);
+            }
+            *o = self.to_f32(acc);
+        }
         for (j, o) in out.into_iter().enumerate() {
-            self.set_fr_bits(base + j, o);
+            self.s_out(base + j, o);
         }
     }
 
@@ -534,16 +535,8 @@ mod tests {
         ];
         for (op, a, b, nearest, zero) in cases {
             let init = [(1, a.to_bits()), (2, b.to_bits())];
-            assert_eq!(
-                exec(&[nm(op, 1, 2)], 0, &init).fr[0][1],
-                nearest.to_bits(),
-                "RM=00 {op:#06x}"
-            );
-            assert_eq!(
-                exec(&[nm(op, 1, 2)], 1, &init).fr[0][1],
-                zero.to_bits(),
-                "RM=01 {op:#06x}"
-            );
+            assert_eq!(exec(&[nm(op, 1, 2)], 0, &init).fr[0][1], nearest.to_bits(), "RM=00 {op:#06x}");
+            assert_eq!(exec(&[nm(op, 1, 2)], 1, &init).fr[0][1], zero.to_bits(), "RM=01 {op:#06x}");
         }
         // FMAC FR0*FR1 + FR2 with FR0 = FR1 = 1, FR2 = -2^-30.
         let init = [(0, 1.0f32.to_bits()), (1, 1.0f32.to_bits()), (2, (-tiny).to_bits())];

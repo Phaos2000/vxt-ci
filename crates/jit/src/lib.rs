@@ -13,8 +13,10 @@ mod inline;
 mod region;
 mod regcache;
 mod fasthash;
+pub mod hostfp;
 mod runtime;
 mod worker;
+pub use codegen::{Abi, DEFAULT_CARRY};
 #[cfg(test)]
 mod tests;
 
@@ -277,6 +279,10 @@ pub struct Jit {
     region_hot: u64,
     /// Regions count their units and edges (set by `SH4_JIT_PROFILE`).
     profile: bool,
+    /// How compiled functions chain (`SH4_JIT_TAIL`, `SH4_JIT_CARRY`; see [`codegen::Abi`]).
+    abi: codegen::Abi,
+    /// The entry shim of `abi` when it is a tail ABI (see [`codegen::shim`]).
+    shim: Option<usize>,
     /// Loop-stop + hook-stop bitmap read by compiled code (see [`runtime::BlockCtx::stops`]).
     stops: Box<[u8]>,
     /// Persistent portion of `stops` (`loop_stops` + `extra_stops`), used to clear `temp_stops` in O(1).
@@ -347,6 +353,8 @@ impl Jit {
     /// Fails if Cranelift cannot target this host.
     pub fn new() -> Result<Self, String> {
         let (module, helper) = codegen::new_module()?;
+        let abi = codegen::Abi::from_env();
+        let shim = if abi.tail { Some(codegen::shim(abi)?) } else { None };
         let region_hot = match std::env::var("SH4_JIT_REGION_HOT") {
             Ok(v) => v.trim().parse().unwrap_or(REGION_HOT),
             Err(_) => REGION_HOT,
@@ -367,6 +375,8 @@ impl Jit {
             seq: 0,
             region_hot,
             profile: std::env::var_os("SH4_JIT_PROFILE").is_some(),
+            abi,
+            shim,
             stops: vec![0; runtime::STOP_BYTES].into_boxed_slice(),
             base_stops: vec![0; runtime::STOP_BYTES].into_boxed_slice(),
             loop_stops: false,
@@ -581,6 +591,28 @@ impl Jit {
         self.region_hot = hot;
     }
 
+    /// How compiled functions chain (see [`codegen::Abi`]).
+    #[must_use]
+    pub fn abi(&self) -> codegen::Abi {
+        self.abi
+    }
+
+    /// Change how compiled functions chain. Every compiled block is dropped first (blocks of two
+    /// ABIs cannot link to each other). Call it before compiling, without the compile worker.
+    ///
+    /// # Errors
+    /// Fails if the entry shim cannot be built.
+    pub fn set_abi(&mut self, abi: codegen::Abi) -> Result<(), String> {
+        if abi == self.abi {
+            return Ok(());
+        }
+        let shim = if abi.tail { Some(codegen::shim(abi)?) } else { None };
+        self.flush();
+        self.abi = abi;
+        self.shim = shim;
+        Ok(())
+    }
+
     /// Entry points (PC and key) of every compiled block, for warming another cache with the same
     /// code. Regions are not listed; they form from the blocks that run hot.
     #[must_use]
@@ -719,7 +751,7 @@ impl Jit {
         self.pending.insert((pc, key), Pending { id, pages, pcs });
         self.stats.async_requests += 1;
         if let Some(worker) = self.worker.as_mut() {
-            worker.submit(Job { id, region, profile: self.profile });
+            worker.submit(Job { id, region, profile: self.profile, abi: self.abi });
             self.in_flight += 1;
         }
     }
@@ -823,7 +855,7 @@ impl Jit {
         let map: *const [*mut u8; runtime::RAM_MAP_LEN] = &raw const *self.ram.as_ref().expect("built above").map;
         let stops = self.stops.as_ptr();
         self.stop_head = None;
-        let outcome = runtime::execute(func, cpu, host, start, chain, &mut self.links, map, stops);
+        let outcome = runtime::execute(func, cpu, host, start, chain, &mut self.links, map, stops, self.shim);
         self.stats.runs += 1;
         self.stats.block_steps += outcome.steps;
         self.stats.block_entries += outcome.entries;
@@ -891,7 +923,7 @@ impl Jit {
         let name = format!("sh4_{}_{}", if is_region { "region" } else { "block" }, self.seq);
         self.seq += 1;
         let hot = (self.region_hot > 0).then_some(self.region_hot);
-        let built = match worker::build(&mut self.module, self.helper, &name, region, hot, self.profile) {
+        let built = match worker::build(&mut self.module, self.helper, &name, region, hot, self.profile, self.abi) {
             Ok(built) => built,
             Err(e) => {
                 eprintln!("jit: block {pc:08x} not compiled: {e}");

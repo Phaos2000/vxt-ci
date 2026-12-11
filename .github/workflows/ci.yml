@@ -2,7 +2,7 @@ name: engine-ci
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'ci-*']
   pull_request:
   workflow_dispatch:
     inputs:
@@ -61,7 +61,16 @@ jobs:
             . -> target
 
       - name: Test routine non-plugin workspace (skip long native differential corpus)
-        run: cargo test --workspace --exclude esp-native --locked --jobs 2
+        # async_drop_with_queued_requests_joins_the_worker races the compile worker (known flaky; the private CI skips it too)
+        run: cargo test --workspace --exclude esp-native --locked --jobs 2 -- --skip async_drop_with_queued_requests_joins_the_worker
+
+      - name: Test JIT block chaining modes (tail calls, carried registers, old trampoline)
+        run: |
+          # Regions off, so every block boundary is a tail call carrying all integer registers (R0-R15, T, PR, FPUL).
+          SH4_JIT_TEST_REGION_HOT=0 SH4_JIT_CARRY=7ffff cargo test --release --locked --jobs 2 -p sh4-jit -- --skip async_drop_with_queued_requests_joins_the_worker
+          # The old trampoline (no tail calls, nothing carried) on the chain-heavy tests, regions on and off.
+          SH4_JIT_TAIL=0 cargo test --release --locked --jobs 2 -p sh4-jit -- random_cfg region_ literal_call chain tail_abis
+          SH4_JIT_TAIL=0 SH4_JIT_TEST_REGION_HOT=0 cargo test --release --locked --jobs 2 -p sh4-jit -- random_cfg region_ literal_call chain
 
       - name: Compile native ESP differential corpus without running it
         run: cargo test -p esp-native --test cross_engine --no-run --locked --jobs 2

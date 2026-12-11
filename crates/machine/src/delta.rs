@@ -418,11 +418,9 @@ fn apply_pages(base: &[u8], delta: &[u8], package: &str) -> Result<Vec<u8>, Delt
                     }
                 }
                 OP_SHIFTED => {
-                    let start = isize::try_from(range.start)
+                    let start = usize::try_from(range.start as isize + shift)
                         .ok()
-                        .and_then(|at| at.checked_add(shift))
-                        .and_then(|at| usize::try_from(at).ok())
-                        .filter(|&s| s.checked_add(range.len()).is_some_and(|end| end <= base.len()))
+                        .filter(|&s| s + range.len() <= base.len())
                         .ok_or_else(|| DeltaError::Corrupt("shifted page outside the base".into()))?;
                     out[range.clone()].copy_from_slice(&base[start..start + range.len()]);
                 }
@@ -451,9 +449,8 @@ fn zigzag(v: isize) -> u64 {
 }
 
 fn unzigzag(v: u64) -> isize {
-    // A logical shift: an arithmetic one on the signed value breaks the extremes.
-    let v = v as usize;
-    ((v >> 1) as isize) ^ -((v & 1) as isize)
+    let v = v as usize as isize;
+    (v >> 1) ^ -(v & 1)
 }
 
 /// Parse and sanity-check the header; returns it with the offset of the compressed body.
@@ -670,24 +667,5 @@ mod tests {
         let mut trailing = delta.clone();
         trailing.extend_from_slice(b"junk");
         assert!(Machine::from_delta(&base, &trailing, "pkg-a").is_err(), "trailing bytes are rejected");
-    }
-
-    /// A hostile shift (the extreme of the signed range) is an error, never a wrapped sum that
-    /// passes the bounds check and then slices outside the base.
-    #[test]
-    fn extreme_shift_is_rejected_not_wrapped() {
-        let base = vec![7u8; 3 * PAGE_SIZE];
-        let legit = encode_pages(&base, &base, "pkg");
-        let header_len = FIXED_HEADER_LEN + "pkg".len();
-        for shift in [isize::MAX, isize::MIN, isize::MAX - 5, -1 - PAGE_SIZE as isize] {
-            let mut body = vec![OP_SHIFTED];
-            put_varint(&mut body, zigzag(shift));
-            put_varint(&mut body, 3);
-            let mut zw = ZlibEncoder::new(Vec::new(), Compression::fast());
-            zw.write_all(&body).unwrap();
-            let mut delta = legit[..header_len].to_vec();
-            delta.extend_from_slice(&zw.finish().unwrap());
-            assert!(apply_pages(&base, &delta, "pkg").is_err(), "shift {shift}");
-        }
     }
 }

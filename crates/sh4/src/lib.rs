@@ -12,7 +12,6 @@ mod exec_ctrl;
 mod exec_fpu;
 mod exec_int;
 pub mod round;
-pub mod vector;
 #[cfg(test)]
 pub(crate) mod testutil;
 

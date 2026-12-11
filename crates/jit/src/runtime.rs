@@ -76,6 +76,9 @@ pub struct BlockCtx {
     /// PC is a loop head the dispatcher must see, so chains and native loops into it leave the run.
     /// Hashed: a shared bit only costs an extra return to the dispatcher.
     pub stops: *const u8,
+    /// Tail calls from one compiled function into the next in this run (tail ABI, counted only
+    /// when profiling; see `codegen::Abi`).
+    pub chains: u64,
 }
 
 /// Entries of [`BlockCtx::ram_map`]: one per 16 MiB of the 32-bit address space (`addr >> 24`).
@@ -158,6 +161,10 @@ pub struct Env<H: JitHost> {
     host: *mut H,
     ctx: *mut BlockCtx,
     clk: Clock,
+    /// While the run rounds toward zero in hardware ([`crate::hostfp`]): the caller's host FPU
+    /// control word, which each interpreted step runs under, and the run's (round-to-zero, with the
+    /// denormal flush when FPSCR.DN is set).
+    hw_rz: Option<(u32, u32)>,
 }
 
 /// The bus a block's steps run on: plain accesses go straight to the host bus, the others sync
@@ -257,10 +264,17 @@ impl<H: JitHost> Env<H> {
         clk.cur_pc = pc;
         clk.step_synced = false;
         clk.exit = false;
+        // The interpreter (`sh4::round`) assumes the host rounds to nearest.
+        if let Some((saved, _)) = self.hw_rz {
+            crate::hostfp::set(saved);
+        }
         let result = {
             let mut wrap = Wrap { host, clk, ctx };
             cpu.step_at(&mut wrap, pc)
         };
+        if let Some((_, run)) = self.hw_rz {
+            crate::hostfp::set(run);
+        }
         ctx.cycles += u64::from(result.cycles);
         ctx.steps += 1;
         ctx.last_pc = pc;
@@ -309,7 +323,9 @@ pub fn execute<H: JitHost>(
     links: &mut [Link],
     ram_map: *const [*mut u8; RAM_MAP_LEN],
     stops: *const u8,
+    shim: Option<usize>,
 ) -> RunOutcome {
+    let hw_rz = crate::hostfp::enabled() && sh4::round::to_zero(cpu.fpscr);
     let cpu_ptr = std::ptr::from_mut(cpu);
     let code_bits = host.bus().code_page_bits().as_ptr();
     let mut ctx = BlockCtx {
@@ -325,6 +341,7 @@ pub fn execute<H: JitHost>(
         ram_map,
         code_bits,
         stops,
+        chains: 0,
     };
     let mut env = Env {
         cpu: cpu_ptr,
@@ -339,11 +356,34 @@ pub fn execute<H: JitHost>(
             exit: false,
             kind: 0,
         },
+        hw_rz: None,
     };
     ctx.env = (&raw mut env).cast::<c_void>();
+    // Blocks compiled under a round-to-zero key expect the host to round toward zero; every block
+    // of this run has the RM the CPU has now (a run does not chain past an FPSCR write).
+    if hw_rz {
+        let saved = crate::hostfp::get();
+        let mut run = crate::hostfp::with_rz(saved);
+        // DN is in the key as well, so the same holds for it; the flush needs round-to-zero.
+        if cpu.fpscr & sh4::cpu::fpscr::DN != 0 && crate::hostfp::dn_enabled() {
+            run = crate::hostfp::with_dn(run);
+        }
+        env.hw_rz = Some((saved, run));
+        crate::hostfp::set(run);
+    }
     let mut f = func;
     let mut entries = 0u64;
-    loop {
+    if let Some(shim) = shim {
+        // SAFETY: `shim` is the entry shim `codegen::shim` built for the ABI `func` was compiled
+        // with: `fn(ctx, entry) -> usize` in the platform convention. It calls `func` with the
+        // carried registers loaded from `cpu`, and the functions it reaches tail-call each other
+        // only through live links (see the trampoline below for the rest of the contract).
+        let enter = unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(*mut BlockCtx, usize) -> usize>(shim) };
+        // SAFETY: as above.
+        unsafe { enter(&raw mut ctx, func as usize) };
+        entries = 1 + ctx.chains;
+    }
+    while shim.is_none() {
         entries += 1;
         // SAFETY: `f` is the entry of a block compiled for this process by `codegen` with the
         // signature `BlockFn`, or a non-zero return of such a block, which the code generator only
@@ -355,6 +395,9 @@ pub fn execute<H: JitHost>(
         }
         // SAFETY: a non-zero return is the entry of a live compiled block (see above).
         f = unsafe { std::mem::transmute::<usize, BlockFn>(next) };
+    }
+    if let Some((saved, _)) = env.hw_rz {
+        crate::hostfp::set(saved);
     }
     RunOutcome {
         steps: ctx.steps,

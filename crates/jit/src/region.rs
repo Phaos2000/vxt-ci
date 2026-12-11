@@ -48,6 +48,10 @@ pub struct Unit {
     pub end: Key,
     /// Most cycles any run of the unit can take.
     pub max_cycles: u64,
+    /// For a unit that ends on JMP @Rn or JSR @Rn: the target Rn holds when it was last set by a
+    /// PC-relative literal load (MOV.L @(disp,PC),Rn) in this unit. Only a plan: the edge compares
+    /// the CPU's PC at run time, like every region edge.
+    pub indirect: Option<u32>,
 }
 
 impl Unit {
@@ -59,8 +63,40 @@ impl Unit {
             cur = key_after(*step, cur);
         }
         let max_cycles = steps.iter().map(|s| if s.delayed { 2 } else { 1 }).sum();
-        Self { pc, key, steps, keys, end: cur, max_cycles }
+        Self { pc, key, steps, keys, end: cur, max_cycles, indirect: None }
     }
+}
+
+/// Whether JMP/JSR targets loaded from a PC-relative literal become region successors
+/// (`SH4_JIT_INDIRECT=0` turns it off: such a unit then always leaves the region at its end).
+fn indirect_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SH4_JIT_INDIRECT").map_or(true, |v| v != "0"))
+}
+
+/// The target of a unit-ending JMP @Rn / JSR @Rn when the last write to Rn in the unit is
+/// MOV.L @(disp,PC),Rn from plain memory (the usual `mov.l .Lfunc,rN; jsr @rN` call). Any other
+/// write to Rn first (including a step that may write every register) gives `None`.
+fn literal_target<B: Bus>(bus: &mut B, unit: &Unit) -> Option<u32> {
+    let last = *unit.steps.last()?;
+    if !matches!(decode(last.raw), Op::Jmp | Op::Jsr) {
+        return None;
+    }
+    let rn = sh4::decode::n(last.raw);
+    for (i, step) in unit.steps[..unit.steps.len() - 1].iter().enumerate().rev() {
+        if decode(step.raw) == Op::MovLPc && sh4::decode::n(step.raw) == rn && !step.delayed {
+            let addr = (step.pc & !3).wrapping_add(4).wrapping_add(u32::from(step.raw & 0xFF) * 4);
+            let phys = addr & 0x1FFF_FFFF;
+            if !bus.is_plain_memory(phys, false) {
+                return None;
+            }
+            return Some(bus.read32(phys));
+        }
+        if crate::footprint::Footprint::of_step(*step, unit.keys[i]).write & (1u64 << rn) != 0 {
+            return None;
+        }
+    }
+    None
 }
 
 /// The units of one compiled function. Unit 0 is the entry.
@@ -95,7 +131,8 @@ fn end_successors(unit: &Unit) -> Vec<u32> {
             vec![branch_target(last.pc, last.raw, false), last.pc.wrapping_add(2)]
         }
         Op::Bra | Op::Bsr => vec![branch_target(last.pc, last.raw, true)],
-        Op::Rts | Op::Jmp | Op::Jsr | Op::Braf | Op::Bsrf | Op::Rte => Vec::new(),
+        Op::Jmp | Op::Jsr => unit.indirect.into_iter().collect(),
+        Op::Rts | Op::Braf | Op::Bsrf | Op::Rte => Vec::new(),
         _ if last.delayed => Vec::new(),
         _ => vec![last.pc.wrapping_add(2)],
     }
@@ -195,7 +232,11 @@ impl Region {
         }
         *total += steps.len();
         let u = self.units.len();
-        self.units.push(Unit::new(pc, key, steps));
+        let mut unit = Unit::new(pc, key, steps);
+        if indirect_enabled() {
+            unit.indirect = literal_target(bus, &unit);
+        }
+        self.units.push(unit);
         self.index.insert((pc, key), u);
         Some(u)
     }

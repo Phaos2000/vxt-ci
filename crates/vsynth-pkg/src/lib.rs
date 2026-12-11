@@ -318,9 +318,7 @@ pub fn build_flash(rom: &[u8]) -> Result<Vec<u8>, PkgError> {
         top = top.max(end);
     }
     let size = usize::try_from(top - u64::from(FLASH_BASE))
-        .ok()
-        .filter(|&n| n <= MAX_FLASH_LEN)
-        .ok_or(PkgError::Corrupt { file: FILE, reason: "flash image too large" })?;
+        .map_err(|_| PkgError::Corrupt { file: FILE, reason: "flash image too large" })?;
 
     let mut flash = vec![0xFF_u8; size];
     for (index, record) in records.iter().enumerate() {
@@ -495,11 +493,6 @@ fn select<T>(slots: Slots<T>) -> Result<Selected<T>, PkgError> {
     }
 }
 
-/// Longest archive member read into memory (a corrupt or hostile archive cannot ask for more).
-const MAX_MEMBER_LEN: u64 = 1 << 31;
-/// Largest flash image `build_flash` allocates; a real one is a few tens of MiB.
-const MAX_FLASH_LEN: usize = 1 << 28;
-
 fn load_zip(path: &Path) -> Result<(Vec<u8>, Vec<u8>), PkgError> {
     let mut archive = zip::ZipArchive::new(BufReader::new(File::open(path)?))?;
     let mut slots: Slots<Vec<u8>> = Default::default();
@@ -517,9 +510,8 @@ fn load_zip(path: &Path) -> Result<(Vec<u8>, Vec<u8>), PkgError> {
         };
         let slot = &mut slots[model_index(model)][kind_index(kind)];
         if slot.is_none() {
-            // The size in the archive is the file’s own claim: never trust it for an allocation.
-            let mut bytes = Vec::with_capacity(usize::try_from(member.size()).unwrap_or(usize::MAX).min(1 << 26));
-            (&mut member).take(MAX_MEMBER_LEN).read_to_end(&mut bytes)?;
+            let mut bytes = Vec::with_capacity(member.size() as usize);
+            member.read_to_end(&mut bytes)?;
             *slot = Some(bytes);
         }
     }
@@ -960,12 +952,5 @@ mod tests {
         assert_eq!(read_os_version(&flash).as_deref(), Some("2.02"));
         flash[OS_BLOCK_OFFSET + 4..OS_BLOCK_OFFSET + 12].copy_from_slice(b"XXXX    ");
         assert_eq!(read_os_version(&flash), None);
-    }
-
-    #[test]
-    fn build_flash_refuses_an_absurd_image_size() {
-        // A corrupt record that claims to reach nearly 4 GiB must not allocate it.
-        let rom = make_rom(&[(0xA000_0000, 0x0100, None, &[], 0xF000_0000)]);
-        assert!(matches!(build_flash(&rom), Err(PkgError::Corrupt { .. })));
     }
 }

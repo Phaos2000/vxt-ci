@@ -43,9 +43,10 @@ pub(crate) fn build(
     region: &Region,
     hot: Option<u64>,
     profile: bool,
+    abi: codegen::Abi,
 ) -> Result<Built, String> {
     let started = Instant::now();
-    let compiled = codegen::compile_region(module, helper, name, region, hot, profile)?;
+    let compiled = codegen::compile_region(module, helper, name, region, hot, profile, abi)?;
     module.finalize_definitions().map_err(|e| e.to_string())?;
     let func = module.get_finalized_function(compiled.func) as usize;
     let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -60,6 +61,8 @@ pub(crate) struct Job {
     pub region: Region,
     /// Whether to add profile counters.
     pub profile: bool,
+    /// How the function hands control to the next (see `codegen::Abi`).
+    pub abi: codegen::Abi,
 }
 
 /// A finished request: the region comes back with the result.
@@ -187,7 +190,7 @@ fn serve(jobs: &Receiver<Msg>, done: &Sender<Done>, stop: &AtomicBool) {
                         let region = &job.region;
                         // A panic in code generation must not take the thread down: the request
                         // fails and its block stays interpreted.
-                        match catch_unwind(AssertUnwindSafe(|| build(m, helper, &name, region, None, job.profile))) {
+                        match catch_unwind(AssertUnwindSafe(|| build(m, helper, &name, region, None, job.profile, job.abi))) {
                             Ok(r) => r,
                             Err(_) => Err("code generation panicked".to_string()),
                         }

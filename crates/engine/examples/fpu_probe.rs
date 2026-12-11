@@ -79,15 +79,6 @@ fn inexact(op: Op, a: f32, b: f32, c: f32) -> bool {
     exact.is_finite() && f64::from(exact as f32) != exact
 }
 
-/// FIPR the way the interpreter computed it before the hardware model (exact f64 sum, one
-/// rounding under FPSCR.RM, DN flush), to count how often the hardware model changes a result.
-fn fipr_ieee(a: [u32; 4], b: [u32; 4], rz: bool, dn: bool) -> u32 {
-    let flush = |x: u32| if dn && x & 0x7f80_0000 == 0 { x & 0x8000_0000 } else { x };
-    let acc: f64 = (0..4).map(|i| f64::from(f32::from_bits(flush(a[i]))) * f64::from(f32::from_bits(flush(b[i])))).sum();
-    let r = if rz { sh4::round::cvt32(acc) } else { acc as f32 };
-    flush(r.to_bits())
-}
-
 fn main() {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let (package, cache_dir, total): (&str, &str, f64) = (&raw[0], &raw[1], raw[2].parse().expect("seconds"));
@@ -113,7 +104,6 @@ fn main() {
     let mut per_sec: Vec<u64> = vec![0; total.ceil() as usize + 1];
     let mut steps = 0u64;
     let mut fpscr_seen: HashMap<u32, u64> = HashMap::new();
-    let (mut fipr_total, mut fipr_changed, mut fipr_max_ulps) = (0u64, 0u64, 0i64);
     while m.cycles < end {
         while let Some((at, bytes)) = events.get(next) {
             if origin + secs(*at) > m.cycles {
@@ -146,19 +136,6 @@ fn main() {
                         }
                         _ => inexact(op, fr(n), fr(mm), 0.0),
                     };
-                if op == Op::Fipr {
-                    let (vn, vm) = (usize::from((raw >> 10) & 3) * 4, usize::from((raw >> 8) & 3) * 4);
-                    let a: [u32; 4] = std::array::from_fn(|i| m.cpu.fr[bank][vm + i]);
-                    let b: [u32; 4] = std::array::from_fn(|i| m.cpu.fr[bank][vn + i]);
-                    let (rz, dn) = (fpscr & 3 == 1, fpscr & (1 << 18) != 0);
-                    let hw = sh4::vector::fipr(a, b, rz, dn);
-                    let old = fipr_ieee(a, b, rz, dn);
-                    fipr_total += 1;
-                    if hw != old {
-                        fipr_changed += 1;
-                        fipr_max_ulps = fipr_max_ulps.max((i64::from(hw) - i64::from(old)).abs());
-                    }
-                }
                 let s = sites.entry(pc).or_default();
                 s.count += 1;
                 s.inexact += u64::from(ix);
@@ -178,10 +155,6 @@ fn main() {
     let all_ix: u64 = sites.values().map(|s| s.inexact).sum();
     println!("{total} s emulated, {steps} steps, {all} FPU arithmetic ops ({:.3} % of steps), {all_ix} inexact single-precision results", 100.0 * all as f64 / steps as f64);
     println!("FPSCR values at FPU ops: {fpscr_seen:x?}");
-    println!(
-        "FIPR: {fipr_total} executed, {fipr_changed} ({:.2} %) differ between the hardware model and an exact IEEE sum, largest difference {fipr_max_ulps} ulp",
-        100.0 * fipr_changed as f64 / fipr_total.max(1) as f64
-    );
     let mut ov: Vec<_> = ops.into_iter().collect();
     ov.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
     println!("\nby op: count inexact");

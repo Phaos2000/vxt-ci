@@ -24,7 +24,8 @@
 use std::cell::Cell;
 
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{AbiParam, Block, Function, InstBuilder, MemFlagsData, Signature, Value, types};
+use cranelift_codegen::ir::{AbiParam, Block, Function, InstBuilder, MemFlagsData, SigRef, Signature, Value, types};
+use cranelift_codegen::isa::CallConv;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
@@ -34,7 +35,7 @@ use sh4::decode::{Op, decode};
 use crate::discover::StepInfo;
 use crate::inline::{InlineEmitter, Vars, branch_target, finish_dyn};
 use crate::region::Region;
-use crate::regcache::{Consts, Reg, RegCache, Touch};
+use crate::regcache::{Consts, Reg, RegCache, Touch, mem_bits, regs_in};
 use crate::runtime::{BlockCtx, Link, STOP_BITS, jit_step};
 use crate::{DIRECT_SLOTS, Key};
 
@@ -61,6 +62,8 @@ pub fn new_module() -> Result<(JITModule, FuncId), String> {
     // in release builds, where it only costs compile time.
     let verifier = if cfg!(any(test, debug_assertions)) { "true" } else { "false" };
     flags.set("enable_verifier", verifier).map_err(|e| e.to_string())?;
+    // Tail calls between compiled functions (see [`Abi`]) need frame pointers in Cranelift.
+    flags.set("preserve_frame_pointers", "true").map_err(|e| e.to_string())?;
     let isa_builder = cranelift_native::builder()?;
     let isa = isa_builder.finish(settings::Flags::new(flags)).map_err(|e| e.to_string())?;
     let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
@@ -86,6 +89,163 @@ fn block_signature(module: &JITModule) -> Signature {
     sig.params.push(AbiParam::new(types::I64));
     sig.returns.push(AbiParam::new(types::I64));
     sig
+}
+
+/// How compiled functions hand control to each other (see `docs/jit-speed-next.md`, *Block
+/// boundary / chaining*). Fixed per cache: every function of a cache, and its links, use one.
+///
+/// * `tail` off: a function returns the next entry and the trampoline in `runtime::execute`
+///   calls it (the old way).
+/// * `tail` on: functions use Cranelift's tail calling convention and a chain is a tail call
+///   (`return_call_indirect`) straight into the next function. A small shim ([`shim`]) enters the
+///   first one. Each chain site has its own indirect jump, which the host predicts per site.
+/// * `carry`: with `tail`, the guest registers in this mask (R0-R15, T, PR, FPUL: bits 0-18)
+///   travel as arguments of the tail call, two per 64-bit argument, instead of going through the
+///   CPU struct. Their CPU copy is stale while code runs, so every function treats them as dirty
+///   and writes them back on every real exit and before every helper step that reads them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Abi {
+    /// Chains are tail calls.
+    pub tail: bool,
+    /// Registers carried in arguments (only with `tail`).
+    pub carry: u64,
+}
+
+/// Registers a carry mask may hold: R0-R15, T, PR, FPUL (the 32-bit integer registers).
+pub const CARRY_ALLOWED: u64 = (1 << 19) - 1;
+
+/// The default carried set: T, R0-R7 and R15 (ten values, five 64-bit arguments: with the context
+/// pointer, six integer arguments, which is what the tail convention passes in registers on x86-64).
+pub const DEFAULT_CARRY: u64 = (1 << 16) | 0xFF | (1 << 15);
+
+impl Abi {
+    /// The old way: return to the trampoline, nothing carried.
+    pub const OFF: Self = Self { tail: false, carry: 0 };
+
+    /// A valid ABI: the carry mask is limited to [`CARRY_ALLOWED`] and needs `tail`.
+    #[must_use]
+    pub const fn new(tail: bool, carry: u64) -> Self {
+        Self { tail, carry: if tail { carry & CARRY_ALLOWED } else { 0 } }
+    }
+
+    /// From the environment: `SH4_JIT_TAIL=0` turns tail calls (and carrying) off;
+    /// `SH4_JIT_CARRY=<hex mask>` sets the carried registers (`0` carries none). Default: tail
+    /// calls with [`DEFAULT_CARRY`].
+    #[must_use]
+    pub fn from_env() -> Self {
+        let tail = std::env::var("SH4_JIT_TAIL").map_or(true, |v| v.trim() != "0");
+        let carry = std::env::var("SH4_JIT_CARRY")
+            .ok()
+            .and_then(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok())
+            .unwrap_or(DEFAULT_CARRY);
+        Self::new(tail, carry)
+    }
+
+    /// Number of 64-bit arguments that carry the registers.
+    #[must_use]
+    pub const fn packed(self) -> usize {
+        (self.carry.count_ones() as usize).div_ceil(2)
+    }
+}
+
+/// Signature of a compiled function under `abi`.
+fn func_signature(module: &JITModule, abi: Abi) -> Signature {
+    if !abi.tail {
+        return block_signature(module);
+    }
+    let mut sig = Signature::new(CallConv::Tail);
+    sig.params.push(AbiParam::new(types::I64));
+    for _ in 0..abi.packed() {
+        sig.params.push(AbiParam::new(types::I64));
+    }
+    sig.returns.push(AbiParam::new(types::I64));
+    sig
+}
+
+/// Pack I32 values two per I64 (the first of a pair in the low half).
+fn pack(b: &mut FunctionBuilder, values: &[Value]) -> Vec<Value> {
+    values
+        .chunks(2)
+        .map(|pair| {
+            let lo = b.ins().uextend(types::I64, pair[0]);
+            match pair.get(1) {
+                Some(&v) => {
+                    let hi = b.ins().uextend(types::I64, v);
+                    let hi = b.ins().ishl_imm_u(hi, 32);
+                    b.ins().bor(lo, hi)
+                }
+                None => lo,
+            }
+        })
+        .collect()
+}
+
+/// Unpack `count` I32 values from I64 arguments packed by [`pack`].
+fn unpack(b: &mut FunctionBuilder, packed: &[Value], count: usize) -> Vec<Value> {
+    let mut out = Vec::with_capacity(count);
+    for &p in packed {
+        out.push(b.ins().ireduce(types::I32, p));
+        if out.len() < count {
+            let hi = b.ins().ushr_imm_u(p, 32);
+            out.push(b.ins().ireduce(types::I32, hi));
+        }
+    }
+    out.truncate(count);
+    out
+}
+
+/// The entry shim for `abi` (a tail ABI): a function `fn(ctx, entry) -> usize` in the platform's
+/// convention that loads the carried registers from the CPU and calls `entry` with them. Built once
+/// per carry mask in a module of its own that lives for the rest of the process.
+///
+/// # Errors
+/// Fails if Cranelift cannot target this host.
+pub fn shim(abi: Abi) -> Result<usize, String> {
+    use std::sync::Mutex;
+    static SHIMS: Mutex<Vec<(u64, usize)>> = Mutex::new(Vec::new());
+    debug_assert!(abi.tail, "the shim is for the tail ABI");
+    let mut shims = SHIMS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(&(_, addr)) = shims.iter().find(|(c, _)| *c == abi.carry) {
+        return Ok(addr);
+    }
+    let (mut module, _) = new_module()?;
+    let mut sig = module.make_signature();
+    sig.params.push(AbiParam::new(types::I64));
+    sig.params.push(AbiParam::new(types::I64));
+    sig.returns.push(AbiParam::new(types::I64));
+    let id = module
+        .declare_function(&format!("sh4_jit_shim_{:x}", abi.carry), Linkage::Local, &sig)
+        .map_err(|e| e.to_string())?;
+    let mut ctx = module.make_context();
+    ctx.func.signature = sig;
+    let tail_sig = func_signature(&module, abi);
+    {
+        let mut fb_ctx = FunctionBuilderContext::new();
+        let mut b = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let (ctx_ptr, func) = (b.block_params(entry)[0], b.block_params(entry)[1]);
+        let cpu = b.ins().load(types::I64, MemFlagsData::trusted(), ctx_ptr, std::mem::offset_of!(BlockCtx, cpu) as i32);
+        let values: Vec<Value> = regs_in(abi.carry).map(|r| mem_bits(&mut b, cpu, r)).collect();
+        let mut args = vec![ctx_ptr];
+        args.extend(pack(&mut b, &values));
+        let sig_ref = b.import_signature(tail_sig);
+        let call = b.ins().call_indirect(sig_ref, func, &args);
+        let ret = b.inst_results(call)[0];
+        b.ins().return_(&[ret]);
+        b.seal_all_blocks();
+        b.finalize(module.target_config());
+    }
+    module.define_function(id, &mut ctx).map_err(|e| e.to_string())?;
+    module.clear_context(&mut ctx);
+    module.finalize_definitions().map_err(|e| e.to_string())?;
+    let addr = module.get_finalized_function(id) as usize;
+    // The code lives as long as the module; the shim is shared by every cache for the rest of
+    // the process, so the module is never dropped.
+    std::mem::forget(module);
+    shims.push((abi.carry, addr));
+    Ok(addr)
 }
 
 /// Whether a block may chain or loop after a step: neither the step nor its delay slot may change
@@ -163,12 +323,13 @@ pub fn compile_region(
     region: &Region,
     hot: Option<u64>,
     profile: bool,
+    abi: Abi,
 ) -> Result<Compiled, String> {
-    let sig = block_signature(module);
+    let sig = func_signature(module, abi);
     let func_id = module.declare_function(name, Linkage::Local, &sig).map_err(|e| e.to_string())?;
     let mut scratch = Function::new();
     scratch.signature = sig.clone();
-    let (first, kinds) = emit_region(module, helper, &mut scratch, region, hot, 0, 0, 0);
+    let (first, kinds) = emit_region(module, helper, &mut scratch, region, hot, 0, 0, 0, abi);
     let counters: Box<[Cell<u64>]> = if profile { (0..kinds.len()).map(|_| Cell::new(0)).collect() } else { Box::new([]) };
     // The counters are a plain array of u64 cells. Their address is compiled in, and the array
     // lives in the function's entry, which owns it.
@@ -176,7 +337,7 @@ pub fn compile_region(
     let mut ctx = module.make_context();
     ctx.func.signature = sig;
     let held = first.read | first.wrote;
-    let (second, kinds2) = emit_region(module, helper, &mut ctx.func, region, hot, base, held, first.wrote);
+    let (second, kinds2) = emit_region(module, helper, &mut ctx.func, region, hot, base, held, first.wrote, abi);
     if second != first || kinds2 != kinds {
         module.clear_context(&mut ctx);
         return Err(format!("register accesses differ between emissions: {first:?} and {second:?}"));
@@ -212,6 +373,8 @@ struct Cx<'a> {
     counters: u64,
     /// The kind of each site so far (units first, then edges and exits in emission order).
     kinds: Vec<u8>,
+    /// With the tail ABI: the signature of the next function, and the carried registers.
+    tail: Option<(SigRef, u64)>,
 }
 
 impl Cx<'_> {
@@ -235,6 +398,7 @@ fn emit_region(
     counters: u64,
     held: u64,
     dirty: u64,
+    abi: Abi,
 ) -> (Touch, Vec<u8>) {
     let helper_ref = module.declare_func_in_func(helper, func);
     let mut fb_ctx = FunctionBuilderContext::new();
@@ -247,8 +411,21 @@ fn emit_region(
     let consts = Consts::load(&mut b, ctx_ptr);
     let vars = Vars::declare(&mut b);
     vars.load(&mut b, ctx_ptr, consts.cpu);
-    let regs = RegCache::new(&mut b, consts, held, dirty);
-    regs.load_held(&mut b);
+    // Carried registers are always held and dirty: the CPU copy of them may be stale on entry.
+    let regs = RegCache::new(&mut b, consts, held | abi.carry, dirty | abi.carry);
+    if abi.carry == 0 {
+        regs.load_held(&mut b);
+    } else {
+        let packed: Vec<Value> = b.block_params(entry)[1..].to_vec();
+        let values = unpack(&mut b, &packed, abi.carry.count_ones() as usize);
+        regs.load_entry(&mut b, abi.carry, &values);
+    }
+    let tail = if abi.tail {
+        let sig = func_signature(module, abi);
+        Some((b.import_signature(sig), abi.carry))
+    } else {
+        None
+    };
 
     let exit = b.create_block();
     let heads: Vec<Block> = (0..region.units.len()).map(|_| b.create_block()).collect();
@@ -260,6 +437,7 @@ fn emit_region(
         hot,
         counters,
         kinds: vec![SITE_UNIT; region.units.len()],
+        tail,
     };
     let mut emitter = InlineEmitter { vars, helper: helper_ref, key: region.units[0].key, regs, exit };
     for u in 0..region.units.len() {
@@ -453,13 +631,17 @@ fn emit_leave(
     cx: &mut Cx,
     key: Key,
 ) {
-    regs.flush(b);
+    // The carried registers go to the next function in arguments; only a real exit stores them.
+    let carry = cx.tail.map_or(0, |(_, c)| c);
+    regs.flush_regs(b, !carry);
     vars.store(b, ctx_ptr, k.cpu);
     let site = cx.site(SITE_EXIT);
     bump(b, cx.counters, site);
     let no_chain = b.create_block();
-    emit_chain(b, ctx_ptr, k.cpu, key, no_chain, cx.hot);
+    let tail = cx.tail.map(|(sig, c)| (sig, regs, c, cx.counters != 0));
+    emit_chain(b, ctx_ptr, k, vars, key, no_chain, cx.hot, tail);
     b.switch_to_block(no_chain);
+    regs.flush_regs(b, carry);
     let zero = b.ins().iconst(types::I64, 0);
     b.ins().return_(&[zero]);
 }
@@ -494,6 +676,13 @@ fn emit_stop_test(b: &mut FunctionBuilder, ctx_ptr: Value, pc: Value, stop: Bloc
     b.ins().brif(hit, stop, &[], go, &[]);
 }
 
+/// Whether the chain epilogue takes the PC and run totals from the variables
+/// (`SH4_JIT_CHAIN_VARS=0` reads them back from memory, as before).
+fn chain_from_vars() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SH4_JIT_CHAIN_VARS").map_or(true, |v| v != "0"))
+}
+
 /// Emit the chaining epilogue: look up the link for the CPU's PC under `key` and return its entry
 /// when the run's budgets allow it; otherwise jump to `no_chain`. The caller has written the run
 /// state and the registers to memory, because the budget check reads the run totals there.
@@ -501,10 +690,27 @@ fn emit_stop_test(b: &mut FunctionBuilder, ctx_ptr: Value, pc: Value, stop: Bloc
 /// With `hot`, every attempt counts in the link slot first (the `hits` field); the attempt that
 /// reaches `hot` goes to `no_chain` instead, so that the dispatcher sees the block and can form a
 /// region from it.
-fn emit_chain(b: &mut FunctionBuilder, ctx_ptr: Value, cpu_ptr: Value, key: Key, no_chain: Block, hot: Option<u64>) {
+#[allow(clippy::too_many_arguments, reason = "the chain's context, one value each")]
+fn emit_chain(
+    b: &mut FunctionBuilder,
+    ctx_ptr: Value,
+    k: Consts,
+    vars: Vars,
+    key: Key,
+    no_chain: Block,
+    hot: Option<u64>,
+    tail: Option<(SigRef, &RegCache, u64, bool)>,
+) {
     let trusted = MemFlagsData::trusted();
     let ctx_off = |field: usize| field as i32;
-    let pc = b.ins().load(types::I32, trusted, cpu_ptr, std::mem::offset_of!(sh4::Cpu, pc) as i32);
+    // With chain_from_vars, the PC and run totals come from the variables the caller has just
+    // stored, and the budgets from the function's invariants, instead of being read back.
+    let from_vars = chain_from_vars();
+    let pc = if from_vars {
+        b.use_var(vars.pc)
+    } else {
+        b.ins().load(types::I32, trusted, k.cpu, std::mem::offset_of!(sh4::Cpu, pc) as i32)
+    };
     let go = b.create_block();
     emit_stop_test(b, ctx_ptr, pc, no_chain, go);
     b.switch_to_block(go);
@@ -535,10 +741,16 @@ fn emit_chain(b: &mut FunctionBuilder, ctx_ptr: Value, cpu_ptr: Value, key: Key,
     let l_func = b.ins().load(types::I64, trusted, link, std::mem::offset_of!(Link, func) as i32);
     let l_steps = b.ins().load(types::I64, trusted, link, std::mem::offset_of!(Link, steps) as i32);
     let l_max = b.ins().load(types::I64, trusted, link, std::mem::offset_of!(Link, max_cycles) as i32);
-    let cycles = b.ins().load(types::I64, trusted, ctx_ptr, ctx_off(std::mem::offset_of!(BlockCtx, cycles)));
-    let steps = b.ins().load(types::I64, trusted, ctx_ptr, ctx_off(std::mem::offset_of!(BlockCtx, steps)));
-    let cycle_limit = b.ins().load(types::I64, trusted, ctx_ptr, ctx_off(std::mem::offset_of!(BlockCtx, cycle_limit)));
-    let step_limit = b.ins().load(types::I64, trusted, ctx_ptr, ctx_off(std::mem::offset_of!(BlockCtx, step_limit)));
+    let (cycles, steps, cycle_limit, step_limit) = if from_vars {
+        (b.use_var(vars.cycles), b.use_var(vars.steps), k.cycle_limit, k.step_limit)
+    } else {
+        (
+            b.ins().load(types::I64, trusted, ctx_ptr, ctx_off(std::mem::offset_of!(BlockCtx, cycles))),
+            b.ins().load(types::I64, trusted, ctx_ptr, ctx_off(std::mem::offset_of!(BlockCtx, steps))),
+            b.ins().load(types::I64, trusted, ctx_ptr, ctx_off(std::mem::offset_of!(BlockCtx, cycle_limit))),
+            b.ins().load(types::I64, trusted, ctx_ptr, ctx_off(std::mem::offset_of!(BlockCtx, step_limit))),
+        )
+    };
     // Same block as the CPU asks for, linked, and within both budgets.
     let same_pc = b.ins().icmp(IntCC::Equal, l_pc, pc);
     let same_key = b.ins().icmp(IntCC::Equal, l_key, key_v);
@@ -554,7 +766,21 @@ fn emit_chain(b: &mut FunctionBuilder, ctx_ptr: Value, cpu_ptr: Value, key: Key,
     let take = b.create_block();
     b.ins().brif(ok, take, &[], no_chain, &[]);
     b.switch_to_block(take);
-    b.ins().return_(&[l_func]);
+    let Some((sig, regs, carry, profile)) = tail else {
+        b.ins().return_(&[l_func]);
+        return;
+    };
+    // Tail ABI: jump straight into the next function, with the carried registers.
+    if profile {
+        let at = std::mem::offset_of!(BlockCtx, chains) as i32;
+        let n = b.ins().load(types::I64, trusted, ctx_ptr, at);
+        let n = b.ins().iadd_imm_u(n, 1);
+        b.ins().store(trusted, n, ctx_ptr, at);
+    }
+    let values = regs.values_of(b, carry);
+    let mut args = vec![ctx_ptr];
+    args.extend(pack(b, &values));
+    b.ins().return_call_indirect(sig, l_func, &args);
 }
 
 /// Emit the native-loop test at the end of a unit: when the CPU's PC is `target_pc` (the start of

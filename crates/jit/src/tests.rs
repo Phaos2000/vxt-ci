@@ -266,10 +266,16 @@ fn compare_mode(
     let (mut cpu_j, bus_j) = build();
     let mut host = TestHost { bus: bus_j, advances: Vec::new() };
     let mut jit = Jit::new().expect("cranelift host");
+    if let Some((abi, profile, _)) = TEST_ABI.get() {
+        jit.set_abi(abi).expect("entry shim");
+        jit.profile = profile;
+    }
     if asynchronous {
         jit.set_async(true).expect("compile worker");
     } else {
-        jit.set_region_hot(TEST_REGION_HOT);
+        // SH4_JIT_TEST_REGION_HOT=0 runs every differential test with regions off, so that every
+        // block boundary is a chain (tail call, with the carried registers).
+        jit.set_region_hot(TEST_ABI.get().map_or(env_region_hot(), |(_, _, hot)| hot));
     }
     let totals_j = match window {
         Some(seed) => run_jit_windowed(&mut cpu_j, &mut host, &mut jit, steps, &mut Rng(seed.wrapping_mul(0x2545_F491_4F6C_DD1D) | 1)),
@@ -286,9 +292,30 @@ fn compare_mode(
 
 const NOP: u16 = 0x0009;
 
+thread_local! {
+    /// When set, [`compare_mode`] runs the JIT under this ABI, with profile counters on or off and
+    /// this region threshold (0: no regions, so every block boundary is a chain)
+    /// (see `tail_abis_match_interpreter`).
+    static TEST_ABI: std::cell::Cell<Option<(crate::Abi, bool, u64)>> = const { std::cell::Cell::new(None) };
+}
+
 /// Chain attempts before a block becomes a region in the differential tests. One makes every
 /// block that is entered twice a region, so the region code runs in most programs.
 const TEST_REGION_HOT: u64 = 1;
+
+/// The region threshold of the differential tests: [`TEST_REGION_HOT`], or
+/// `SH4_JIT_TEST_REGION_HOT` from the environment (`0` runs every test with regions off, so that
+/// every block boundary is a chain, with the carried registers).
+fn env_region_hot() -> u64 {
+    std::env::var("SH4_JIT_TEST_REGION_HOT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(TEST_REGION_HOT)
+}
+
+/// Whether the differential tests form regions (false under `SH4_JIT_TEST_REGION_HOT=0`). Tests
+/// that count formed regions only assert the count when this is true; the compare against the
+/// interpreter still runs either way.
+fn regions_on() -> bool {
+    env_region_hot() != 0
+}
 
 #[test]
 fn alu_loop_matches_interpreter() {
@@ -1426,7 +1453,7 @@ fn random_cfg_programs_match_interpreter() {
         );
         regions += jit.stats.regions_formed;
     }
-    assert!(regions > 300, "regions formed: {regions}");
+    assert!(regions > 300 || !regions_on(), "regions formed: {regions}");
 }
 
 /// Budgets at every point: the same structured programs with step limits from 1 to 200 (every
@@ -1478,7 +1505,7 @@ fn region_across_two_pages_is_dropped_when_one_page_is_written() {
         800,
     );
     assert!(jit.stats.invalidated > 0, "the page write invalidated nothing");
-    assert!(jit.stats.regions_formed > 0, "no region was formed");
+    assert!(jit.stats.regions_formed > 0 || !regions_on(), "no region was formed");
 }
 
 #[test]
@@ -1527,9 +1554,14 @@ fn phase5_families_are_planned_inline() {
     let fpu_sys = (0..=u16::MAX).find(|&raw| decode(raw) == Op::LdsLFpscr).expect("encoding exists");
     let step = crate::discover::StepInfo { pc: 0x1_0000, raw: fpu_sys, delayed: false, slot: 0 };
     assert!(plan(step, disabled).is_none(), "FPSCR forms with the FPU disabled raise on the helper");
-    // Still on the helper (not inline in this phase): the RTE, LDC SR, and the double-precision forms.
-    for op in [Op::Rte, Op::LdcSr, Op::Fdiv] {
-        assert!(helper_ops.contains(&format!("{op:?}")), "{op:?} expected on the helper");
+    // Still on the helper: RTE. LDC Rm,SR is inline in privileged blocks (SH4_JIT_LDCSR), and
+    // on the helper in user mode, where it raises.
+    assert!(helper_ops.contains("Rte"), "Rte expected on the helper");
+    let ldc = 0x400E | 8 << 8;
+    let step = crate::discover::StepInfo { pc: 0x1_0000, raw: ldc, delayed: false, slot: 0 };
+    assert!(plan(step, user).is_none(), "LDC SR in user mode must raise on the helper");
+    if std::env::var("SH4_JIT_LDCSR").map_or(true, |v| v != "0") {
+        assert!(plan(step, normal).is_some(), "LDC SR in privileged mode");
     }
 }
 
@@ -1574,7 +1606,9 @@ fn random_fpu_op(rng: &mut Rng) -> u16 {
     let n = rng.below(16) as u16;
     let m = rng.below(16) as u16;
     let addr = 1 + rng.below(7) as u16;
-    match rng.below(24) {
+    match rng.below(26) {
+        24 => 0xF003 | n << 8 | m << 4, // fdiv
+        25 => 0xF06D | n << 8,          // fsqrt
         0 => 0xF000 | n << 8 | m << 4,
         1 => 0xF001 | n << 8 | m << 4,
         2 => 0xF002 | n << 8 | m << 4,
@@ -1783,4 +1817,637 @@ fn nan_operands_match_interpreter() {
             }
         }
     }
+}
+
+/// An ordinary f32: either sign, an exponent from 2^-27 to 2^27, any mantissa. Most sums and
+/// products of these are inexact, so rounding toward zero differs from rounding to nearest.
+fn ordinary_f32(rng: &mut Rng) -> u32 {
+    let sign = (rng.below(2) as u32) << 31;
+    let exp = 100 + rng.below(55) as u32;
+    sign | exp << 23 | (rng.next() as u32 & 0x007F_FFFF)
+}
+
+#[test]
+fn fpu_round_to_zero_matches_interpreter() {
+    // FPSCR.RM = 01 (the sound code's mode) with inexact operands, FMAC-heavy, with an FDIV (a
+    // helper step, which runs the interpreter under the caller's rounding) in some loops: the
+    // hardware round-to-zero path (`hostfp`) and the software one must both give the interpreter's
+    // bits.
+    for seed in 1..=300u64 {
+        let mut rng = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
+        let len = 8 + rng.below(24) as usize;
+        let ops: Vec<u16> = (0..len)
+            .map(|_| {
+                let n = rng.below(16) as u16;
+                let m = rng.below(16) as u16;
+                match rng.below(12) {
+                    0 => 0xF000 | n << 8 | m << 4,             // fadd
+                    1 => 0xF001 | n << 8 | m << 4,             // fsub
+                    2 => 0xF002 | n << 8 | m << 4,             // fmul
+                    3..=5 => 0xF00E | n << 8 | m << 4,         // fmac
+                    6 => 0xF02D | n << 8,                      // float fpul,frn
+                    7 => 0xF03D | m << 8,                      // ftrc frm,fpul
+                    8 => 0xF00D | n << 8,                      // fsts fpul,frn
+                    9 => 0xF003 | n << 8 | m << 4,             // fdiv (helper)
+                    10 => 0xF00C | n << 8 | m << 4,            // fmov
+                    _ => 0xF05D | n << 8,                      // fabs
+                }
+            })
+            .collect();
+        let code = looped(&ops);
+        let dn = rng.below(4) != 0;
+        let fpscr = (u32::from(dn) << 18) | 1;
+        let mut fr = [[0u32; 16]; 2];
+        for bank in &mut fr {
+            for r in bank.iter_mut() {
+                *r = ordinary_f32(&mut rng);
+            }
+        }
+        let fpul = rng.next() as u32;
+        compare(
+            &[(0x0001_0000, code)],
+            |cpu, _bus| {
+                cpu.fpscr = fpscr;
+                cpu.fr = fr;
+                cpu.fpul = fpul;
+                cpu.set_sr(sr::MD);
+            },
+            3000,
+        );
+    }
+}
+
+#[test]
+fn fpu_round_to_zero_constant_chain() {
+    // FLDI1 and FADD build 2^25 and 3 from constants in one block; their sum 2^25 + 3 is inexact
+    // (round to nearest gives 2^25 + 4, toward zero 2^25). Cranelift folds constant FADDs rounding
+    // to nearest, so the inline code must fold them itself (`inline::const_f32`).
+    let mut ops = vec![0xF19D, 0xF29D, 0xF39D]; // fldi1 fr1; fldi1 fr2; fldi1 fr3
+    ops.push(0xF230); // fadd fr3,fr2: 2
+    ops.push(0xF230); // fadd fr3,fr2: 3
+    ops.extend(std::iter::repeat_n(0xF110, 25)); // fadd fr1,fr1, 25 times: 2^25
+    ops.push(0xF120); // fadd fr2,fr1: 2^25 + 3
+    ops.push(0xF51C); // fmov fr1,fr5: kept past the next iteration's FLDI
+    ops.push(0xF222); // fmul fr2,fr2: 9
+    ops.push(0xF122); // fmul fr2,fr1: the folded sum times 9, inexact too
+    ops.push(0xF61C); // fmov fr1,fr6
+    ops.push(0xF221); // fsub fr2,fr2 - fr2 = 0
+    for dn in [false, true] {
+        let (c, _) = compare(
+            &[(0x0001_0000, looped(&ops))],
+            |cpu, _bus| {
+                cpu.fpscr = (u32::from(dn) << 18) | 1;
+                cpu.set_sr(sr::MD);
+            },
+            3000,
+        );
+        // 2^25 rounded toward zero, and 2^25 * 9 toward zero (both exactly representable here).
+        assert_eq!(c.fr[0][5], 33_554_432f32.to_bits(), "dn {dn}");
+        assert_eq!(c.fr[0][6], 301_989_888f32.to_bits(), "dn {dn}");
+    }
+}
+
+/// Speed of an FPU-heavy loop under FPSCR.RM = 01 (the sound code's mode): run it with
+/// `SH4_JIT_HWRZ=1` and `=0` to compare the hardware and software round-to-zero paths, and
+/// `SH4_JIT_HWDN=0` to time the hardware rounding with the inline denormal flush.
+/// `cargo test --release -p sh4-jit bench_round_to_zero -- --ignored --nocapture`
+#[test]
+#[ignore = "timing, run by hand"]
+#[allow(clippy::cast_precision_loss, reason = "small counts and a rate")]
+fn bench_round_to_zero() {
+    // A filter-like body: FMACs, FMULs, FADDs and FSUBs on values that stay finite, plus FLOAT and
+    // FTRC, as the sample loops mix them.
+    let ops: Vec<u16> = vec![
+        0xF1EE, 0xF2EE, 0xF3FE, 0xF412, 0xF530, 0xF641, 0xF7DE, 0xF8CE, // fmac, fmul, fadd, fsub
+        0xF92D, 0xF83D, 0xFA9E, 0xFB8E, 0xFCAE, 0xF5B2, 0xF4C0, 0xF6A1, // float, ftrc, fmac...
+    ];
+    let code = looped(&ops);
+    let mut bus = TestBus::new();
+    bus.load(0x0001_0000, &code);
+    let mut cpu = Cpu::new();
+    cpu.pc = 0x0001_0000;
+    cpu.set_sr(sr::MD);
+    cpu.fpscr = (1 << 18) | 1;
+    for (i, r) in cpu.fr[0].iter_mut().enumerate() {
+        *r = (0.37f32 + i as f32 * 0.011).to_bits();
+    }
+    cpu.fr[0][0] = 0.999f32.to_bits();
+    let mut host = TestHost { bus, advances: Vec::new() };
+    let mut jit = Jit::new().expect("cranelift host");
+    jit.set_region_hot(TEST_REGION_HOT);
+    run_jit(&mut cpu, &mut host, &mut jit, 1_000_000);
+    let steps = 300_000_000;
+    let t = std::time::Instant::now();
+    run_jit(&mut cpu, &mut host, &mut jit, steps);
+    let s = t.elapsed().as_secs_f64();
+    eprintln!(
+        "hw_rz {} hw_dn {}: {steps} steps in {s:.3} s = {:.0} M steps/s (fr1 {:#x})",
+        crate::hostfp::enabled(),
+        crate::hostfp::dn_enabled(),
+        steps as f64 / s / 1e6,
+        cpu.fr[0][1]
+    );
+}
+
+/// An f32 at or near the bottom of the range: denormals, the smallest normals, values a little
+/// above 2^-126 (whose differences and products are denormal, exactly or not), and a few ordinary
+/// values so that sums and FMACs mix scales.
+fn tiny_f32(rng: &mut Rng) -> u32 {
+    let sign = (rng.below(2) as u32) << 31;
+    let mant = rng.next() as u32 & 0x007F_FFFF;
+    let bits = match rng.below(10) {
+        0 => mant.max(1),                          // denormal
+        1 => 1,                                    // the smallest denormal
+        2 => 0x007F_FFFF,                          // the largest denormal
+        3 => 0x0080_0000 | (mant & 0xFF),          // just above 2^-126
+        4 | 5 => (1 + rng.below(40) as u32) << 23 | mant, // 2^-126 .. 2^-86
+        6 => (100 + rng.below(40) as u32) << 23 | mant,   // 2^-27 .. 2^13
+        7 => 0,
+        8 => (127 - rng.below(3) as u32) << 23,           // 1, 1/2, 1/4: exact scalings
+        _ => (64 + rng.below(20) as u32) << 23 | mant,    // 2^-63 .. 2^-44: products land low
+    };
+    sign | bits
+}
+
+#[test]
+fn fpu_denormal_flush_in_hardware_matches_interpreter() {
+    // FPSCR.DN = 1 and RM = 01 (the sound code's mode), where the host FPU flushes denormal
+    // operands and results itself (`hostfp::with_dn`): denormal operands of every arithmetic
+    // form, compares and FTRC; results that are denormal exactly (2^-100 * 2^-27) and after
+    // truncation; results just above 2^-126; moves, FABS and FNEG of denormals (never flushed);
+    // and FDIV helper steps in between, which run the interpreter under the caller's mode.
+    for seed in 1..=400u64 {
+        let mut rng = Rng(seed.wrapping_mul(0xA076_1D64_78BD_642F) | 1);
+        let len = 8 + rng.below(24) as usize;
+        let ops: Vec<u16> = (0..len)
+            .map(|_| {
+                let n = rng.below(16) as u16;
+                let m = rng.below(16) as u16;
+                match rng.below(16) {
+                    0 => 0xF000 | n << 8 | m << 4,     // fadd
+                    1 => 0xF001 | n << 8 | m << 4,     // fsub
+                    2 | 3 => 0xF002 | n << 8 | m << 4, // fmul
+                    4 | 5 => 0xF00E | n << 8 | m << 4, // fmac
+                    6 => 0xF004 | n << 8 | m << 4,     // fcmp/eq
+                    7 => 0xF005 | n << 8 | m << 4,     // fcmp/gt
+                    8 => 0xF03D | m << 8,              // ftrc
+                    9 => 0xF00D | n << 8,              // fsts fpul,frn (a denormal from FPUL)
+                    10 => 0xF01D | m << 8,             // flds
+                    11 => 0xF00C | n << 8 | m << 4,    // fmov
+                    12 => 0xF05D | n << 8,             // fabs
+                    13 => 0xF04D | n << 8,             // fneg
+                    14 => 0xF003 | n << 8 | m << 4,    // fdiv (helper)
+                    _ => 0x0029 | (rng.below(8) as u16) << 8, // movt rn: the compare results
+                }
+            })
+            .collect();
+        let code = looped(&ops);
+        let mut fr = [[0u32; 16]; 2];
+        for bank in &mut fr {
+            for r in bank.iter_mut() {
+                *r = tiny_f32(&mut rng);
+            }
+        }
+        let fpul = tiny_f32(&mut rng);
+        // Mostly the sound code's mode; some runs with DN alone or RM alone, so that the blocks of
+        // the other keys are checked next to it.
+        let fpscr = match rng.below(6) {
+            0 => 1 << 18,
+            1 => 1,
+            _ => (1 << 18) | 1,
+        };
+        compare(
+            &[(0x0001_0000, code)],
+            |cpu, _bus| {
+                cpu.fpscr = fpscr;
+                cpu.fr = fr;
+                cpu.fpul = fpul;
+                cpu.set_sr(sr::MD);
+            },
+            3000,
+        );
+    }
+}
+
+#[test]
+fn fmov_pair_moves_match_interpreter() {
+    // FPSCR.SZ = 1: the FMOV family moves register pairs (DRn and XDn) with two longword accesses.
+    // The inline code requires 8-byte aligned RAM; every other address (4-aligned only, which the
+    // interpreter accepts, misaligned ones, which raise, the RAM chunk edges where the low word is
+    // in the next chunk, P4) runs on the helper. Mixed with arithmetic, FRCHG (the other bank) and
+    // FSCHG (back to single moves), with stores into the code page now and then.
+    for seed in 1..=300u64 {
+        let mut rng = Rng(seed.wrapping_mul(0xE703_7ED1_A0B4_28DB) | 1);
+        let len = 8 + rng.below(24) as usize;
+        let ops: Vec<u16> = (0..len)
+            .map(|_| {
+                let n = rng.below(16) as u16;
+                let m = rng.below(16) as u16;
+                let addr = 1 + rng.below(7) as u16;
+                match rng.below(20) {
+                    0 | 1 => 0xF008 | n << 8 | addr << 4,  // fmov @rm,drn/xdn
+                    2 | 3 => 0xF009 | n << 8 | addr << 4,  // fmov @rm+,drn/xdn
+                    4 | 5 => 0xF006 | n << 8 | addr << 4,  // fmov @(r0,rm),drn/xdn
+                    6 | 7 => 0xF00A | addr << 8 | m << 4,  // fmov drm/xdm,@rn
+                    8 | 9 => 0xF00B | addr << 8 | m << 4,  // fmov drm/xdm,@-rn
+                    10 => 0xF007 | addr << 8 | m << 4,     // fmov drm/xdm,@(r0,rn)
+                    11 | 12 => 0xF00C | n << 8 | m << 4,   // fmov between pairs
+                    13 => 0xF00E | n << 8 | m << 4,        // fmac (single, FR values)
+                    14 => 0xF000 | n << 8 | m << 4,        // fadd
+                    15 => 0xFBFD,                          // frchg
+                    16 => 0xF3FD,                          // fschg
+                    17 => 0x7000 | addr << 8 | (rng.below(3) as u16 * 4), // add #0/4/8,rn
+                    18 => 0xF003 | n << 8 | m << 4,        // fdiv (helper; under SZ = 0 only single)
+                    _ => 0x0009,
+                }
+            })
+            .collect();
+        let code = looped(&ops);
+        let bytes: Vec<u8> = (0..0x2000).map(|_| rng.next() as u8).collect();
+        let bases: [u32; 7] = std::array::from_fn(|_| match rng.below(8) {
+            // The code page itself (stores there must invalidate and leave the run).
+            0 => 0x0001_0000 + 8 * rng.below(8) as u32,
+            1 => {
+                let edge = EDGE_ADDRS[rng.below(EDGE_ADDRS.len() as u64) as usize];
+                edge.wrapping_sub(4 * rng.below(3) as u32)
+            }
+            2 => 0x0020_0004 + 8 * rng.below(32) as u32, // 4-aligned, not 8
+            3 => 0x0020_0001 + rng.below(64) as u32,     // any alignment
+            _ => 0x0020_0000 + 8 * rng.below(256) as u32, // the plain fast path
+        });
+        let r0 = [0u32, 4, 8, 0x40, 0xFFFF_FFF8, 2][rng.below(6) as usize];
+        let mut fr = [[0u32; 16]; 2];
+        for bank in &mut fr {
+            for r in bank.iter_mut() {
+                *r = special_f32(&mut rng);
+            }
+        }
+        let fpscr = (1 << 20) | ((rng.below(2) as u32) << 21) | ((rng.below(2) as u32) << 18) | rng.below(2) as u32;
+        let regs = random_regs(&mut rng);
+        compare(
+            &[(0x0001_0000, code)],
+            |cpu, bus| {
+                cpu.r = regs;
+                cpu.r[0] = r0;
+                for (i, b) in bases.iter().enumerate() {
+                    cpu.r[i + 1] = *b;
+                }
+                for (i, b) in bytes.iter().enumerate() {
+                    let at = if i < 0x1000 { 0x0020_0000 + i as u32 } else { 0x00FF_F000 + i as u32 - 0x1000 };
+                    bus.mem[at as usize] = *b;
+                }
+                cpu.fpscr = fpscr;
+                cpu.fr = fr;
+                cpu.set_sr(sr::MD);
+            },
+            2000,
+        );
+    }
+}
+
+/// Speed of a tone-render-like loop under FPSCR.SZ = 1: 8-byte FMOV loads, stores and pair moves
+/// between FMACs. `SH4_JIT_FMOV64=0` puts the moves back on the helper.
+/// `cargo test --release -p sh4-jit bench_fmov_pairs -- --ignored --nocapture`
+#[test]
+#[ignore = "timing, run by hand"]
+#[allow(clippy::cast_precision_loss, reason = "small counts and a rate")]
+fn bench_fmov_pairs() {
+    let ops: Vec<u16> = vec![
+        0xE000, // mov #0,r0
+        0xF059, // fmov @r5+,dr0
+        0xF152, // fmul fr5,fr1
+        0xF10C, // fmov dr0,xd0
+        0xF266, // fmov @(r0,r6),dr2
+        0xF28E, // fmac fr0,fr8,fr2
+        0xF39E, // fmac fr0,fr9,fr3
+        0xF627, // fmov dr2,@(r0,r6)
+        0xF8C0, // fadd fr12,fr8
+        0xE010, // mov #0x10,r0
+        0xF01C, // fmov xd0,dr0
+        0xF266, // fmov @(r0,r6),dr2
+        0xF2AE, // fmac fr0,fr10,fr2
+        0xF627, // fmov dr2,@(r0,r6)
+        0x75F8, // add #-8,r5: the pop moved it by 8
+        0x0009,
+    ];
+    let code = looped(&ops);
+    let mut bus = TestBus::new();
+    bus.load(0x0001_0000, &code);
+    let mut cpu = Cpu::new();
+    cpu.pc = 0x0001_0000;
+    cpu.set_sr(sr::MD);
+    cpu.fpscr = (1 << 20) | (1 << 18) | 1;
+    cpu.r[5] = 0x0020_0000;
+    cpu.r[6] = 0x0020_1000;
+    for (i, r) in cpu.fr[0].iter_mut().enumerate() {
+        *r = (0.37f32 + i as f32 * 0.011).to_bits();
+    }
+    let mut host = TestHost { bus, advances: Vec::new() };
+    let mut jit = Jit::new().expect("cranelift host");
+    jit.set_region_hot(TEST_REGION_HOT);
+    run_jit(&mut cpu, &mut host, &mut jit, 1_000_000);
+    let steps = 100_000_000;
+    let t = std::time::Instant::now();
+    run_jit(&mut cpu, &mut host, &mut jit, steps);
+    let s = t.elapsed().as_secs_f64();
+    eprintln!("fmov pairs: {steps} steps in {s:.3} s = {:.0} M steps/s", steps as f64 / s / 1e6);
+}
+
+#[test]
+fn rare_integer_forms_inline_match_interpreter() {
+    // The integer forms moved from the helper to inline code: SHAL, ROTL/ROTR, ROTCL/ROTCR (T in
+    // and out), SHLL16/SHLR16, TST #imm,R0, CMP/HS, NEG, MOVT, CLRT/SETT, with BT/BF side exits so
+    // that every T value is observed, and random register values with the sign and low bits set.
+    for seed in 1..=400u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9FB2_1C65_1E98_DF25) | 1);
+        let len = 6 + rng.below(24) as usize;
+        let mut ops: Vec<u16> = Vec::new();
+        for _ in 0..len {
+            let n = rng.below(16) as u16;
+            let m = rng.below(16) as u16;
+            let imm = rng.below(256) as u16;
+            ops.push(match rng.below(16) {
+                0 => 0x4020 | n << 8,          // shal
+                1 => 0x4004 | n << 8,          // rotl
+                2 => 0x4005 | n << 8,          // rotr
+                3 => 0x4024 | n << 8,          // rotcl
+                4 => 0x4025 | n << 8,          // rotcr
+                5 => 0x4028 | n << 8,          // shll16
+                6 => 0x4029 | n << 8,          // shlr16
+                7 => 0xC800 | imm,             // tst #imm,r0
+                8 => 0x3002 | n << 8 | m << 4, // cmp/hs
+                9 => 0x600B | n << 8 | m << 4, // neg
+                10 => 0x0029 | n << 8,         // movt
+                11 => 0x0008,                  // clrt
+                12 => 0x0018,                  // sett
+                13 => 0x300C | n << 8 | m << 4, // add
+                14 => 0x8900 | 1,              // bt over the next instruction
+                _ => 0x8B00 | 1,               // bf over the next instruction
+            });
+        }
+        ops.push(0x0009);
+        ops.push(0x0009);
+        let code = looped(&ops);
+        let regs: [u32; 16] = std::array::from_fn(|_| match rng.below(4) {
+            0 => 0x8000_0000 | rng.next() as u32,
+            1 => rng.below(4) as u32,
+            2 => 0xFFFF_FFFF - rng.below(3) as u32,
+            _ => rng.next() as u32,
+        });
+        let t = rng.below(2) != 0;
+        compare(
+            &[(0x0001_0000, code)],
+            |cpu, _| {
+                cpu.r = regs;
+                cpu.set_t(t);
+            },
+            2000,
+        );
+    }
+}
+
+#[test]
+fn mac_div_carry_forms_inline_match_interpreter() {
+    // The SH4_JIT_INT2 forms: MUL.L, MULS.W, MULU.W, DMULS.L, DMULU.L, STS/LDS MACH/MACL, CLRMAC,
+    // DIV0U, DIV0S, DIV1 (Q and M in SR, T cached), ADDC, SUBC, NEGC, with BT/BF side exits and
+    // runs of DIV1 as the firmware's division loops use them.
+    for seed in 1..=150u64 {
+        let mut rng = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
+        let len = 6 + rng.below(28) as usize;
+        let mut ops: Vec<u16> = Vec::new();
+        for _ in 0..len {
+            let n = rng.below(16) as u16;
+            let m = rng.below(16) as u16;
+            let nm = n << 8 | m << 4;
+            match rng.below(20) {
+                0 => ops.push(0x0007 | nm), // mul.l
+                1 => ops.push(0x200F | nm), // muls.w
+                2 => ops.push(0x200E | nm), // mulu.w
+                3 => ops.push(0x300D | nm), // dmuls.l
+                4 => ops.push(0x3005 | nm), // dmulu.l
+                5 => ops.push(0x000A | n << 8), // sts mach
+                6 => ops.push(0x001A | n << 8), // sts macl
+                7 => ops.push(0x400A | n << 8), // lds mach
+                8 => ops.push(0x401A | n << 8), // lds macl
+                9 => ops.push(0x0028),          // clrmac
+                10 => ops.push(0x0019),         // div0u
+                11 => ops.push(0x2007 | nm),    // div0s
+                12 => {
+                    for _ in 0..1 + rng.below(8) {
+                        ops.push(0x3004 | nm); // div1
+                    }
+                }
+                13 => ops.push(0x300E | nm), // addc
+                14 => ops.push(0x300A | nm), // subc
+                15 => ops.push(0x600A | nm), // negc
+                16 => ops.push(0x0029 | n << 8), // movt
+                17 => ops.push(0x0002 | n << 8), // stc sr,rn (reads Q, M and T)
+                18 => ops.push(0x8900 | 1),      // bt over the next instruction
+                _ => ops.push(0x8B00 | 1),       // bf over the next instruction
+            }
+        }
+        ops.push(0x0009);
+        ops.push(0x0009);
+        let code = looped(&ops);
+        let regs: [u32; 16] = std::array::from_fn(|_| match rng.below(4) {
+            0 => 0x8000_0000 | rng.next() as u32,
+            1 => rng.below(4) as u32,
+            2 => 0xFFFF_FFFF - rng.below(3) as u32,
+            _ => rng.next() as u32,
+        });
+        let t = rng.below(2) != 0;
+        let qm = rng.below(4) as u32;
+        let (mach, macl) = (rng.next() as u32, rng.next() as u32);
+        compare(
+            &[(0x0001_0000, code)],
+            |cpu, _| {
+                cpu.r = regs;
+                cpu.set_sr(cpu.sr | qm << 8);
+                cpu.set_t(t);
+                cpu.mach = mach;
+                cpu.macl = macl;
+            },
+            2000,
+        );
+    }
+}
+
+#[test]
+fn ldc_sr_inline_matches_interpreter() {
+    // LDC Rm,SR inline (SH4_JIT_LDCSR): new T, Q, M, S, IMASK, and R0-R7 bank swaps when MD and
+    // RB change, followed by code that reads and writes R0-R7 in the new bank. LDC SR ends the
+    // block, so the code after it runs as a new block.
+    for seed in 1..=150u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x8CB9_2BA7_2F3D_8DD7) | 1);
+        let len = 6 + rng.below(20) as usize;
+        let mut ops: Vec<u16> = Vec::new();
+        for _ in 0..len {
+            let n = rng.below(16) as u16;
+            let m = rng.below(16) as u16;
+            let k = 8 + rng.below(8) as u16; // a non-banked register for the SR value
+            ops.push(match rng.below(8) {
+                0 | 1 => 0x400E | k << 8,           // ldc rk,sr
+                2 => 0x0002 | n << 8,               // stc sr,rn
+                3 => 0x300C | n << 8 | m << 4,      // add
+                4 => 0x6003 | n << 8 | m << 4,      // mov
+                5 => 0x7001 | n << 8,               // add #1
+                6 => 0x8900 | 1,                    // bt over the next instruction
+                _ => 0x0029 | n << 8,               // movt
+            });
+        }
+        ops.push(0x0009);
+        ops.push(0x0009);
+        let code = looped(&ops);
+        // SR values for R8-R15: MD set (so LDC SR stays legal), RB, IMASK, Q, M, S, T random; FD,
+        // BL clear.
+        let sr_val = |rng: &mut Rng| {
+            (1u32 << 30) | (rng.below(2) as u32) << 29 | (rng.next() as u32 & 0x3F3)
+        };
+        let mut regs: [u32; 16] = std::array::from_fn(|_| rng.next() as u32);
+        for r in &mut regs[8..] {
+            *r = sr_val(&mut rng);
+        }
+        let bank: [u32; 8] = std::array::from_fn(|_| rng.next() as u32);
+        let start = sr_val(&mut rng);
+        compare(
+            &[(0x0001_0000, code)],
+            |cpu, _| {
+                cpu.set_sr(start);
+                cpu.r = regs;
+                cpu.r_bank = bank;
+            },
+            1500,
+        );
+    }
+}
+
+#[test]
+fn literal_call_targets_match_interpreter() {
+    // JSR @R1 with R1 from MOV.L @(disp,PC),R1 becomes a region edge (SH4_JIT_INDIRECT). The two
+    // callees rewrite the literal in turn, so the planned target is wrong every other call and
+    // the run-time PC compare must send the edge to the exit path.
+    let w = |v: u32| [v as u16, (v >> 16) as u16];
+    let mut code = vec![
+        0xD102, // 0x10000 mov.l @(0x1000C),r1
+        0x410B, // 0x10002 jsr @r1
+        0x0009, // 0x10004 nop
+        0x7201, // 0x10006 add #1,r2
+        0xAFFA, // 0x10008 bra 0x10000
+        0x0009, // 0x1000A nop
+    ];
+    code.extend(w(0x0001_0020)); // 0x1000C literal
+    code.resize(0x10, 0x0009);
+    code.extend([
+        0x7303, // 0x10020 add #3,r3
+        0x2542, // 0x10022 mov.l r4,@r5
+        0x000B, // 0x10024 rts
+        0x0009, // 0x10026 nop
+    ]);
+    code.resize(0x18, 0x0009);
+    code.extend([
+        0x7305, // 0x10030 add #5,r3
+        0x2562, // 0x10032 mov.l r6,@r5
+        0x000B, // 0x10034 rts
+        0x0009, // 0x10036 nop
+    ]);
+    for swap in [false, true] {
+        let (_, jit) = compare(
+            &[(0x0001_0000, code.clone())],
+            |cpu, _| {
+                cpu.r[4] = if swap { 0x0001_0030 } else { 0x0001_0020 };
+                // Without the swap the callee stores to a data page, so the code stays compiled.
+                cpu.r[5] = if swap { 0x0001_000C } else { 0x0002_0000 };
+                cpu.r[6] = 0x0001_0020;
+            },
+            3000,
+        );
+    }
+}
+
+#[test]
+fn rte_inline_matches_interpreter() {
+    // RTE with a NOP slot inline (SH4_JIT_RTE): SR <- SSR with the R0-R7 bank swap, PC <- SPC.
+    // Each pass flips SSR.RB, so every other RTE swaps banks; the code reads and writes R0-R7.
+    let w = |v: u32| [v as u16, (v >> 16) as u16];
+    let mut code = vec![
+        0xD903, // 0x10000 mov.l @(0x1000C+4=0x10010),r9 -> literal at 0x10010
+        0x494E, // 0x10002 ldc r9,spc
+        0x4A3E, // 0x10004 ldc r10,ssr
+        0x301C, // 0x10006 add r1,r0
+        0x002B, // 0x10008 rte
+        0x0009, // 0x1000A nop
+        0x0009, // 0x1000C
+        0x0009, // 0x1000E
+    ];
+    code.extend(w(0x0001_0018)); // 0x10010 literal: SPC
+    code.extend([0x0009, 0x0009]); // 0x10014
+    code.extend([
+        0x7001, // 0x10018 add #1,r0
+        0x6203, // 0x1001A mov r0,r2
+        0xDC02, // 0x1001C mov.l @(0x10028),r12
+        0x2ACA, // 0x1001E xor r12,r10
+        0x0029, // 0x10020 movt r0
+        0xAFED, // 0x10022 bra 0x10000
+        0x0009, // 0x10024 nop
+        0x0009, // 0x10026
+    ]);
+    code.extend(w(1 << 29)); // 0x10028 literal: RB
+    for seed in 1..=60u64 {
+        let mut rng = Rng(seed.wrapping_mul(0xA076_1D64_78BD_642F) | 1);
+        let sr_val = |rng: &mut Rng| (1u32 << 30) | (rng.below(2) as u32) << 29 | (rng.next() as u32 & 0x3F3);
+        let regs: [u32; 16] = std::array::from_fn(|_| rng.next() as u32);
+        let bank: [u32; 8] = std::array::from_fn(|_| rng.next() as u32);
+        let start = sr_val(&mut rng);
+        let ssr = sr_val(&mut rng);
+        compare(
+            &[(0x0001_0000, code.clone())],
+            |cpu, _| {
+                cpu.set_sr(start);
+                cpu.r = regs;
+                cpu.r[10] = ssr;
+                cpu.r_bank = bank;
+            },
+            2000,
+        );
+    }
+}
+
+/// Every way of chaining gives the interpreter's results: the trampoline, tail calls with nothing
+/// carried, the default carried set, every carryable register (more arguments than the host passes
+/// in registers, so some go on the stack), T alone and an odd count. Structured programs with
+/// regions, budgets cut at every step and moving cycle caps. Tail modes must actually chain.
+#[test]
+fn tail_abis_match_interpreter() {
+    use crate::Abi;
+    let abis = [
+        Abi::OFF,
+        Abi::new(true, 0),
+        Abi::new(true, crate::DEFAULT_CARRY),
+        Abi::new(true, crate::codegen::CARRY_ALLOWED),
+        Abi::new(true, 1 << 16),
+        Abi::new(true, 0b1_0000_0000_0000_0111),
+    ];
+    for abi in abis {
+        for (profile, hot) in [(false, 0), (true, 0), (true, TEST_REGION_HOT), (false, 40)] {
+            TEST_ABI.set(Some((abi, profile, hot)));
+            let mut chained = 0;
+            for seed in 1..=40u64 {
+                let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+                let code = random_cfg(&mut rng);
+                let regs = random_regs(&mut rng);
+                let setup = |cpu: &mut Cpu, _: &mut TestBus| cpu.r = regs;
+                let (_, jit) = compare(&[(CFG_BASE, code.clone())], setup, 3000);
+                assert_eq!(jit.abi(), abi);
+                chained += jit.stats.block_entries - jit.stats.runs;
+                for steps in [1, 7, 33, 150] {
+                    compare(&[(CFG_BASE, code.clone())], setup, steps);
+                }
+                compare_with(&[(CFG_BASE, code.clone())], setup, 600, Some(seed));
+            }
+            if hot != TEST_REGION_HOT && (profile || !abi.tail) {
+                assert!(chained > 100, "{abi:?} hot {hot}: chained {chained}");
+            }
+        }
+    }
+    TEST_ABI.set(None);
 }
